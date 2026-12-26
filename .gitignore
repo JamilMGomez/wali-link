@@ -1,5 +1,16 @@
-.pio
+# PlatformIO
+.pio/
+# VS Code (dejamos solo la config compartible)
 .vscode/.browse.c_cpp.db*
 .vscode/c_cpp_properties.json
 .vscode/launch.json
-.vscode/ipch
+.vscode/ipch/
+# Binarios y temporales
+*.bin
+*.elf
+*.map
+*.o
+*.a
+# Sistema
+.DS_Store
+Thumbs.db
