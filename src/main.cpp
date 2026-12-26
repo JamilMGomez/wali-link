@@ -108,7 +108,7 @@ struct SdLock {
 
 // Version del firmware: formato AAMMDD.HHMM (fecha/hora de la ultima modificacion).
 // Se actualiza automaticamente en cada cambio del codigo.
-#define FW_VERSION "261226.1232"
+#define FW_VERSION "261226.1605"
 const char* DIR_BASE = "/ESP32_ir-devices";
 const char* CFG_DIR  = "/ESP32_config";
 const char* CFG_PATH = "/ESP32_config/config.txt";
@@ -1319,6 +1319,7 @@ const char PAGINA[] PROGMEM = R"HTML(
  <button class="ajustes-btn" onclick="guardarSF()">Guardar SF</button>
  <p class="info" style="margin-top:8px">Token (clave compartida):</p>
  <input id="lora-token" style="width:50%;padding:6px" placeholder="Token">
+ <p class="info" style="margin-top:4px;font-size:.8em">El token guardado se muestra 15 s al abrir Ajustes y luego se oculta. Escribí uno nuevo para cambiarlo.</p>
  <button class="ajustes-btn" onclick="guardarToken()">Guardar token</button>
  <button class="ajustes-btn" onclick="generarToken()">Generar</button>
  <hr style="border-color:var(--accent2);margin:14px 0">
@@ -1425,6 +1426,7 @@ const char PAGINA[] PROGMEM = R"HTML(
  <label class="info"><input type="checkbox" id="tg-activo"> Activar notificaciones Telegram</label>
  <p class="info" style="margin-top:8px">Token del bot:</p>
  <input id="tg-token" style="width:90%;padding:6px" placeholder="123456789:AAH...">
+ <p class="info" style="margin-top:4px;font-size:.8em">El token guardado se muestra 15 s al abrir Ajustes y luego se oculta. Escribí uno nuevo para cambiarlo.</p>
  <p class="info">Chat ID (tuyo o del grupo):</p>
  <input id="tg-chatid" style="width:60%;padding:6px" placeholder="-100123456789">
  <div style="margin-top:10px">
@@ -1506,6 +1508,10 @@ const char PAGINA[] PROGMEM = R"HTML(
   <p class="info">Wali Link es software libre: podes redistribuirlo y/o modificarlo bajo los terminos de la Licencia Publica General de GNU (GNU GPL) version 3, publicada por la Free Software Foundation. Se distribuye con la esperanza de que sea util, pero SIN NINGUNA GARANTIA. El texto completo esta en https://www.gnu.org/licenses/gpl-3.0.html</p>
   <p class="info" style="margin-top:12px"><b>Autor</b></p>
   <p class="info">Jamil Messelmani Gomez.</p>
+  <p class="info" style="margin-top:4px">
+   GitHub: <a href="https://github.com/JamilMGomez/" target="_blank" rel="noopener" style="color:var(--accent)">github.com/JamilMGomez</a><br>
+   GitLab: <a href="https://gitlab.com/JamilGomez" target="_blank" rel="noopener" style="color:var(--accent)">gitlab.com/JamilGomez</a>
+  </p>
 
   <p class="info" style="margin-top:12px"><b>Agradecimientos</b></p>
   <p class="info">
@@ -2286,7 +2292,22 @@ const char PAGINA[] PROGMEM = R"HTML(
   const db=document.getElementById('det-btn');
   db.textContent = det.activa ? 'Deteccion Local: ON' : 'Deteccion Local: OFF';
   db.style.background = det.activa ? '#1b5e20' : '#8b1a1a';
+  revelarSecretos();
   cargarWifiEstado();
+ }
+ // Revela los tokens guardados por 15 s al abrir Ajustes y luego los borra del navegador.
+ // Si el usuario edita el campo mientras tanto, no se pisa su texto.
+ function revelarSecretos(){
+  fetch('/api/secretos').then(function(r){return r.json();}).then(function(s){
+   var lt=document.getElementById('lora-token'), tt=document.getElementById('tg-token');
+   if(lt && s.lora){ lt.value=s.lora; }
+   if(tt && s.tg){ tt.value=s.tg; }
+   clearTimeout(window._secTO);
+   window._secTO=setTimeout(function(){
+    if(lt && s.lora && lt.value===s.lora){ lt.value=''; lt.placeholder='•••• (oculto · escribí para cambiar)'; }
+    if(tt && s.tg && tt.value===s.tg){ tt.value=''; tt.placeholder='•••• (oculto · escribí para cambiar)'; }
+   },15000);
+  }).catch(function(){});
  }
   //ntfy
  function verAyudaNtfy(){ const a=document.getElementById('ntfy-ayuda'); a.style.display=(a.style.display==='none')?'block':'none'; }
@@ -7834,6 +7855,12 @@ void setup(){
     AUTH(r);
     // No enviamos el token al navegador (secreto de solo escritura); solo si esta puesto.
     r->send(200,"application/json","{\"sf\":"+String(cfg.loraSF)+",\"token_set\":"+String(cfg.loraToken.length()?"true":"false")+",\"ttl\":"+String(cfg.relayTtl)+"}");
+  });
+  // Revelado temporal de secretos: SOLO se sirve al abrir Ajustes (bajo AUTH). El navegador
+  // los muestra unos segundos y luego borra el dato del DOM; no se guardan en el frontend.
+  server.on("/api/secretos",HTTP_GET,[](AsyncWebServerRequest*r){
+    AUTH(r);
+    r->send(200,"application/json","{\"lora\":\""+jsonEscape(cfg.loraToken)+"\",\"tg\":\""+jsonEscape(cfg.tgToken)+"\"}");
   });
   // Uso del sistema (solo se calcula al pedirlo, al abrir la pestana Estado)
   server.on("/api/sistema-uso",HTTP_GET,[](AsyncWebServerRequest*r){
