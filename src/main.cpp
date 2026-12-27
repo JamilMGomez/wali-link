@@ -108,7 +108,7 @@ struct SdLock {
 
 // Version del firmware: formato AAMMDD.HHMM (fecha/hora de la ultima modificacion).
 // Se actualiza automaticamente en cada cambio del codigo.
-#define FW_VERSION "261226.1605"
+#define FW_VERSION "261227.1300"
 const char* DIR_BASE = "/ESP32_ir-devices";
 const char* CFG_DIR  = "/ESP32_config";
 const char* CFG_PATH = "/ESP32_config/config.txt";
@@ -208,6 +208,12 @@ String   webTxDest = "", webTxCmd = "", webTxArg = "";
 volatile bool webBorrarChat = false;   // pedido de borrar el chat (se aplica en el loop)
 volatile bool recargarReglasPend = false;   // recargar reglas a RAM: lo hace el loop (no la tarea web)
 volatile bool fwUpdatePend = false;          // actualizar firmware desde la SD: lo hace el loop (bloqueante)
+volatile bool fwHttpReboot = false;          // reiniciar tras una actualizacion por el portal (OTA HTTP)
+volatile bool fwUploadCompleto = false;       // una subida de firmware por el portal termino OK (gatea el 200/reinicio)
+String fwHttpErr = "";                        // error de la ultima subida de firmware por el portal
+volatile bool alarmaSilenciadaBoot = false;   // el toque de BOOT silencio una alarma local en este press: no disparar regla BOOT al soltar
+uint32_t fwUltChunkMs = 0;                     // millis del ultimo chunk de subida OTA; detecta una sesion colgada (desconexion)
+volatile bool otaSDActiva = false;             // OTA desde microSD en curso: bloquea una subida por portal concurrente (ambos usan el mismo Update)
 volatile bool apStaCambioPend = false;       // aplicar on/off del AP concurrente: lo hace el loop (no la tarea web)
 volatile bool flushLogReq = false;           // volcar el log pendiente: lo hace el loop
 uint32_t msgNuevos = 0;   // mensajes libres sin leer
@@ -1230,6 +1236,7 @@ const char PAGINA[] PROGMEM = R"HTML(
    <option value="HUMO">Cuando el humo cruza un valor</option>
    <option value="PERIODICO">Cada cierto tiempo (periodico)</option>
    <option value="ARRANQUE">Al iniciar</option>
+   <option value="BOOT">Botón BOOT (toque corto)</option>
    <option value="LORA">Al recibir un comando LoRa</option>
    <option value="ALARMA">Cuando la alarma de incendio</option>
    <option value="PIN">Señal de pin (NA/NC)</option>
@@ -1487,13 +1494,26 @@ const char PAGINA[] PROGMEM = R"HTML(
  </div></details>
  <details class="aj-sec"><summary>Sistema</summary>
  <div class="aj-body">
- <button class="opcion" style="background:#2a7" onclick="reiniciarPlaca()">Reiniciar</button>
+ <button class="opcion" style="background:#2a7" onclick="reiniciarNodo()">Reiniciar</button>
  <hr style="border-color:var(--accent2);margin:24px 0">
  <p class="info" style="margin:0 0 4px"><b>Actualizar firmware desde microSD</b></p>
  <p class="info" style="margin:0 0 8px">Copia <code>firmware.bin</code> a la raiz de la microSD (y, recomendado, <code>firmware.md5</code> con su suma MD5). Luego comproba e instala. No cortes la energia durante el proceso.</p>
  <button class="ajustes-btn" style="display:block;margin:0 0 10px" onclick="fwComprobar()">Comprobar firmware en SD</button>
  <button class="ajustes-btn" id="btn-fw-inst" style="display:block;background:#8b1a1a;margin:0 0 4px" onclick="fwInstalar()" disabled>Instalar actualizacion</button>
  <p id="fw-estado" class="info"></p>
+ <hr style="border-color:var(--accent2);margin:24px 0">
+ <p class="info" style="margin:0 0 4px"><b>Actualizar firmware desde el portal</b></p>
+ <p class="info" style="margin:0 0 8px">Disponible <b>solo por la red propia del nodo (AP)</b>, no por WiFi/router. Primero carga el <code>firmware.md5</code> y despues el <code>firmware.bin</code>; se verifica la suma antes de instalar. No cortes la energia durante el proceso.</p>
+ <p class="info" style="margin:0 0 4px">1) Archivo MD5:</p>
+ <input type="file" id="fw-md5" accept=".md5,.txt" style="display:block;margin:0 0 6px">
+ <button class="ajustes-btn" id="btn-fw-md5" style="display:block;margin:0 0 12px" onclick="fwCargarMd5()">Cargar MD5</button>
+ <div id="fw-bin-box" style="display:none">
+  <p class="info" style="margin:0 0 4px">2) Archivo firmware.bin:</p>
+  <input type="file" id="fw-file" accept=".bin" style="display:block;margin:0 0 10px">
+  <button class="ajustes-btn" id="btn-fw-up" style="display:block;background:#8b1a1a;margin:0 0 4px" onclick="fwSubir()">Subir e instalar</button>
+ </div>
+ <div id="fw-up-bar" style="display:none;height:10px;background:var(--accent2);border-radius:5px;overflow:hidden;margin:6px 0"><div id="fw-up-fill" style="height:100%;width:0;background:var(--accent)"></div></div>
+ <p id="fw-up-estado" class="info"></p>
  <hr style="border-color:var(--hi);margin:24px 0">
  <button class="opcion" style="background:#8b1a1a" onclick="resetTotal()">Resetear TODAS las configuraciones</button>
  <p class="info" style="color:#e9a">Borra toda la configuracion, dispositivos, reglas y deja el sistema de fabrica.</p>
@@ -1503,9 +1523,33 @@ const char PAGINA[] PROGMEM = R"HTML(
   <p class="info" style="font-size:1.2em;color:var(--accent);margin-bottom:0"><b>Wali Link</b></p>
   <p class="info" style="margin-top:2px">Sistema de automatizacion y alarma para nodos ESP32 + LoRa.</p>
   <p class="info" style="margin-top:12px"><b>Declaracion legal</b></p>
-  <p class="info">Este firmware es un proyecto educativo de automatizacion desarrollado con fines de aprendizaje. Se entrega "tal cual", sin garantia de ningun tipo. No esta certificado como equipo de deteccion de incendios ni sustituye a los sistemas de alarma homologados: no debe usarse como unico medio de proteccion de personas o bienes. El autor y la institucion no se responsabilizan por danos derivados de su uso.</p>
+  <p class="info">Este firmware es un proyecto educativo de automatizacion desarrollado con fines de aprendizaje. Se entrega "tal cual", sin garantia de ningun tipo. No esta certificado como equipo de deteccion de incendios ni sustituye a los sistemas de alarma homologados: no debe usarse como unico medio de proteccion de personas o bienes. El autor y la institucion no se responsabilizan por da&ntilde;os o perjuicios derivados de su uso. El autor no se hace responsable por filtraciones de datos personales provocadas por terceros, ni por da&ntilde;os a dispositivos ajenos al ecosistema de los nodos, ni de una eventual guerra termonuclear, ni de que repruebes tu examen por no estudiar lo suficiente.</p>
   <p class="info" style="margin-top:12px"><b>Licencia</b></p>
   <p class="info">Wali Link es software libre: podes redistribuirlo y/o modificarlo bajo los terminos de la Licencia Publica General de GNU (GNU GPL) version 3, publicada por la Free Software Foundation. Se distribuye con la esperanza de que sea util, pero SIN NINGUNA GARANTIA. El texto completo esta en https://www.gnu.org/licenses/gpl-3.0.html</p>
+
+  <p class="info" style="margin-top:12px"><b>Politica de privacidad</b></p>
+  <p class="info">Wali Link funciona de forma local en el nodo. El proyecto no tiene servidores propios ni recopila o envia datos a sus autores: no hay telemetria.</p>
+  <p class="info" style="margin-top:4px"><b>Se guarda en el nodo</b> (microSD y memoria interna): la configuracion (incluidas las credenciales WiFi y los tokens de LoRa y de notificaciones), las reglas, los dispositivos IR y los registros de eventos. Todo queda en tu nodo; protegelo cuidando el acceso fisico y la microSD.</p>
+  <p class="info" style="margin-top:4px"><b>Sale del nodo solo si lo configuras:</b> las notificaciones a Telegram y ntfy (el texto del aviso viaja a esos servicios de terceros, sujetos a sus propias politicas de privacidad) y la consulta de hora por NTP. Los mensajes LoRa viajan por radio entre nodos sin cifrado; no envies datos sensibles por esa via.</p>
+  <p class="info" style="margin-top:4px"><b>Seguridad:</b> el portal exige usuario y clave, bloquea una IP tras varios intentos fallidos y no conserva los tokens en el navegador salvo un breve revelado al abrir Ajustes. La actualizacion de firmware por el portal solo se admite por la red propia del nodo (AP) y con verificacion MD5. Cambia las credenciales de fabrica.</p>
+  <p class="info" style="margin-top:4px"><b>Proteccion de datos:</b> si el sistema se despliega en una institucion y llegara a registrar datos de personas, quien lo opera es el responsable del tratamiento y debe cumplir la normativa local de proteccion de datos personales (en Paraguay, la legislacion vigente en la materia) e informar a los afectados cuando corresponda. Por defecto, Wali Link no recopila datos personales de terceros.</p>
+  <p class="info" style="margin-top:4px"><b>Contacto:</b> para consultas de privacidad o para reportar un problema, abri un issue en el repositorio del proyecto (GitHub o GitLab; ver la seccion Autor). Mas adelante puede habilitarse un correo dedicado.</p>
+
+  <p class="info" style="margin-top:12px"><b>Librerias de terceros y sus licencias</b></p>
+  <p class="info">Wali Link se publica bajo GPLv3 e incorpora librerias de codigo abierto, cada una bajo su propia licencia:</p>
+  <p class="info" style="margin-top:4px">
+   - Arduino core para ESP32 (Espressif) &mdash; LGPL-2.1 / Apache-2.0<br>
+   - ESPAsyncWebServer y AsyncTCP &mdash; LGPL-3.0<br>
+   - IRremoteESP8266 &mdash; LGPL-2.1<br>
+   - U8g2 (olikraus) &mdash; BSD-2-Clause<br>
+   - arduino-LoRa (sandeepmistry) &mdash; MIT<br>
+   - RTClib (Adafruit) &mdash; MIT<br>
+   - DallasTemperature &mdash; LGPL-2.1<br>
+   - OneWire &mdash; licencia permisiva (tipo MIT)
+  </p>
+  <p class="info" style="margin-top:4px">Las marcas y nombres de terceros (Telegram, ntfy, etc.) pertenecen a sus respectivos duenos; su mencion no implica afiliacion. "Wall-E" es marca de Disney/Pixar: el nombre Wali Link solo hace un guino y no tiene relacion con ellos.</p>
+  <p class="info" style="margin-top:4px"><b>Uso de radio:</b> el modulo LoRa opera en 433 MHz (banda ISM). Su uso debe respetar la normativa local de radiocomunicaciones (en Paraguay, la CONATEL), incluidos los limites de potencia y de ciclo de trabajo.</p>
+
   <p class="info" style="margin-top:12px"><b>Autor</b></p>
   <p class="info">Jamil Messelmani Gomez.</p>
   <p class="info" style="margin-top:4px">
@@ -2596,6 +2640,35 @@ const char PAGINA[] PROGMEM = R"HTML(
    else alert('No se pudo: '+(d.msg||''));
   }catch(e){ alert('Error de red: '+e); }
  }
+ // Subir el firmware.bin directamente desde el navegador (sin microSD), con barra de progreso.
+ // Paso 1: leer el firmware.md5 (del lado del navegador) y recien ahi habilitar la carga del .bin.
+ function fwCargarMd5(){
+  const f=document.getElementById('fw-md5').files[0];
+  const est=document.getElementById('fw-up-estado');
+  if(!f){ alert('Elegí el archivo firmware.md5'); return; }
+  const rd=new FileReader();
+  rd.onload=function(){ const m=(rd.result||'').trim().toLowerCase().match(/[0-9a-f]{32}/);
+   if(!m){ est.textContent='El MD5 no es válido (se esperan 32 caracteres hexadecimales).'; window._fwmd5=''; document.getElementById('fw-bin-box').style.display='none'; return; }
+   window._fwmd5=m[0]; document.getElementById('fw-bin-box').style.display='block';
+   est.textContent='MD5 cargado ('+m[0].slice(0,8)+'…). Ahora elegí el firmware.bin.'; };
+  rd.onerror=function(){ est.textContent='No se pudo leer el archivo MD5.'; };
+  rd.readAsText(f);
+ }
+ // Paso 2: subir el .bin (el MD5 viaja como parametro y el nodo lo valida antes de instalar).
+ function fwSubir(){
+  if(!window._fwmd5){ alert('Primero cargá el firmware.md5'); return; }
+  const f=document.getElementById('fw-file').files[0];
+  if(!f){ alert('Elegí el archivo firmware.bin'); return; }
+  if(!confirm('¿Instalar este firmware?\n\nEl nodo se reiniciará al terminar. NO cortes la energía durante el proceso.')) return;
+  const est=document.getElementById('fw-up-estado'), bar=document.getElementById('fw-up-bar'), fill=document.getElementById('fw-up-fill'), btn=document.getElementById('btn-fw-up');
+  const fd=new FormData(); fd.append('firmware', f, f.name);
+  const x=new XMLHttpRequest(); x.open('POST','/api/fw-upload?md5='+encodeURIComponent(window._fwmd5));
+  bar.style.display='block'; btn.disabled=true; est.textContent='Subiendo...';
+  x.upload.onprogress=function(e){ if(e.lengthComputable){ const p=Math.round(e.loaded*100/e.total); fill.style.width=p+'%'; est.textContent='Subiendo '+p+'%'; } };
+  x.onload=function(){ btn.disabled=false; if(x.status===200){ fill.style.width='100%'; est.textContent='Instalado. El nodo se está reiniciando con la versión nueva; volvé a entrar al portal en ~30 segundos.'; } else { est.textContent='Error: '+(x.responseText||('HTTP '+x.status)); } };
+  x.onerror=function(){ btn.disabled=false; est.textContent='Error de conexión durante la subida.'; };
+  x.send(fd);
+ }
 
  // Pantalla de aviso de reinicio, reutilizable (reinicio manual, cambio de WiFi, forzar AP)
  function splashReinicio(){
@@ -2603,7 +2676,7 @@ const char PAGINA[] PROGMEM = R"HTML(
    '<div style="font-size:2.6em;font-weight:700;letter-spacing:3px;color:var(--hi)">REINICIANDO...</div>'+
    '<div style="font-size:1.15em;margin-top:18px;color:var(--info)">Recargue esta p&aacute;gina cuando el nodo haya terminado de iniciar.</div></div>';
  }
- async function reiniciarPlaca(){
+ async function reiniciarNodo(){
   if(!confirm('Reiniciar el nodo ahora?')) return;
   splashReinicio();
   try{ await fetch('/api/reiniciar'); }catch(e){}
@@ -2698,6 +2771,7 @@ const char PAGINA[] PROGMEM = R"HTML(
   else if(t==='HUMO') c.innerHTML='<select id="d-comp" style="padding:6px"><option value="&gt;">mayor que</option><option value="&lt;">menor que</option></select> <input id="d-valor" type="number" min="0" max="4095" style="width:90px;padding:6px" placeholder="humo 0-4095"><p class="info" style="margin-top:6px">Valor crudo del MQ-2. Requiere la detecci&oacute;n local activada. Para referencia, los umbrales de alarma se ven en la pesta&ntilde;a Alarma.</p>';
   else if(t==='PERIODICO') c.innerHTML='Cada <input id="d-min" type="number" min="1" step="1" style="width:70px;padding:6px" placeholder="min"> minuto(s)<p class="info" style="margin-top:6px">El primer disparo ocurre reci&eacute;n tras ese intervalo (no al arrancar). &Uacute;til para enviar estado por LoRa o notificaciones peri&oacute;dicas.</p>';
   else if(t==='ARRANQUE') c.innerHTML='<p class="info">Se dispara una sola vez, unos segundos despu&eacute;s de que el nodo inicia. &Uacute;til para avisar que arranc&oacute; (ej. notificaci&oacute;n o LoRa).</p>';
+  else if(t==='BOOT') c.innerHTML='<p class="info">Se dispara con un <b>toque corto</b> del bot&oacute;n BOOT del nodo (hasta 2 s), siempre que la alarma no est&eacute; sonando (en ese caso el toque la silencia). &Uacute;til para asignarle una acci&oacute;n propia, por ejemplo enviar un comando LoRa para silenciar o activar la alarma de otro nodo.</p>';
   else if(t==='LORA') c.innerHTML='<input id="d-cmd" style="width:70%;padding:6px" placeholder="Nombre del comando (ej: LUZ_AULA)">';
   else if(t==='ALARMA') c.innerHTML='<select id="d-alarma" style="padding:6px"><option value="inicio">se activa (incendio)</option><option value="fin">se resetea</option></select>';
   else if(t==='PIN'){
@@ -4386,6 +4460,7 @@ void procesarAlarma(){
   // Reset por boton fisico BOOT
   if(digitalRead(BOOT_PIN)==LOW && alarmaEnclavada){
     alarmaEnclavada=false; estadoAlarma=AL_NORMAL; pruebaAlarma=false; registrar("ALARMA: reseteada");
+    alarmaSilenciadaBoot=true;   // este toque silencio una alarma: el handler de BOOT no debe disparar ademas la regla BOOT
     dispararReglaAlarma("fin");
     digitalWrite(BUZZER_PIN,LOW);
     snoozeHastaMs=0; ultimaEmergenciaMs=0;
@@ -5997,6 +6072,21 @@ void dispararReglaAlarma(const String& evento){
   }
 }
 
+// Dispara reglas con disparador BOOT (toque corto del boton, con la alarma en reposo).
+// Permite asignar al boton una funcion personalizada por regla (ej. enviar un comando LoRa).
+void dispararReglaBoot(){
+  for(int i=0;i<cantReglasRAM;i++){
+    Regla& r = reglasRAM[i];
+    if(!r.activa) continue;
+    if(r.dispTipo=="BOOT"){
+      if(condicionesCumplen(r)){
+        ejecutarAccion(r);
+        registrar("AUTOM: regla '"+r.nombre+"' ejecutada por boton BOOT");
+      }
+    }
+  }
+}
+
 // Traduce un disparador a texto legible
 String disparadorLegible(const String& tipo, const String& param){
   if(tipo=="HORA") return "A las "+param;
@@ -6005,6 +6095,7 @@ String disparadorLegible(const String& tipo, const String& param){
   if(tipo=="HUMO"){ int b=param.indexOf('|'); return "Si humo "+param.substring(0,b)+" "+param.substring(b+1); }
   if(tipo=="PERIODICO") return "Cada "+param+" min";
   if(tipo=="ARRANQUE") return "Al arrancar el nodo";
+  if(tipo=="BOOT") return "Al tocar el boton BOOT";
   if(tipo=="LORA") return "Al recibir CMD '"+param+"'";
   if(tipo=="ALARMA") return param=="inicio" ? "Cuando hay incendio" : "Cuando se resetea la alarma";
   if(tipo=="PIN"){
@@ -7420,6 +7511,64 @@ void setup(){
     fwUpdatePend=true;
     r->send(200,"application/json","{\"ok\":true}");
   });
+  // Subida de firmware por el portal (OTA por HTTP): actualizar desde el celular sin desmontar
+  // el tablero ni usar microSD. Restricciones: solo por la red propia (AP), MD5 obligatorio,
+  // un solo uploader a la vez. El grabado va directo a la particion OTA inactiva; si algo falla
+  // (MD5, corte, archivo invalido) se aborta y el nodo sigue con el firmware actual.
+  server.on("/api/fw-upload", HTTP_POST,
+    [](AsyncWebServerRequest*r){
+      // Auth + rate-limit TAMBIEN aca: un POST sin parte de archivo no ejecuta el callback de subida,
+      // asi que sin esto un POST vacio caeria en el 200/reinicio sin autenticar.
+      AUTH(r);
+      // (el 401 por "no autorizado" es defensa; el no-auth normal ya lo cubre AUTH, arriba)
+      if(fwHttpErr.length()){ registrarNivel(1,"FW: subida por portal rechazada/fallida ("+fwHttpErr+")"); r->send(fwHttpErr=="no autorizado"?401:400,"text/plain",fwHttpErr); return; }
+      if(!fwUploadCompleto){ r->send(400,"text/plain","no se recibio el archivo firmware"); return; }
+      if(Update.hasError()){ registrarNivel(1,String("FW: error en subida por portal: ")+Update.errorString()); r->send(400,"text/plain",String("error: ")+Update.errorString()); return; }
+      registrarNivel(1,"FW: actualizacion por portal OK, reiniciando");
+      fwUploadCompleto=false; r->send(200,"text/plain","OK"); fwHttpReboot=true;   // el loop reinicia tras responder
+    },
+    [](AsyncWebServerRequest*r, String filename, size_t index, uint8_t *data, size_t len, bool final){
+      if(index==0){
+        fwUploadCompleto=false; fwHttpErr="";
+        // Auth manual (sin enviar respuesta desde el callback) + misma politica de bloqueo por IP que AUTH.
+        uint32_t _ip=(uint32_t)r->client()->remoteIP();
+        if(ipBloqueada(_ip)){ fwHttpErr="bloqueado"; return; }
+        if(!r->authenticate(cfg.webUser.c_str(),cfg.webPass.c_str())){
+          if(r->hasHeader("Authorization")) loginFallo(_ip, hashCred(r->header("Authorization")));
+          fwHttpErr="no autorizado"; return;
+        }
+        loginOk(_ip);
+        // (1) Solo por la red propia del nodo (AP): la peticion debe haber entrado por la interfaz del SoftAP.
+        IPAddress apip=WiFi.softAPIP();
+        if(!(apip[0] && r->client()->localIP()==apip)){ fwHttpErr="solo disponible por la red propia del nodo (AP)"; return; }
+        // (2) MD5 obligatorio: ?md5=<32 hex>. Update rechaza la imagen en end() si la suma no coincide.
+        String md5=""; if(r->hasParam("md5")) md5=r->getParam("md5")->value();
+        md5.trim(); md5.toLowerCase();
+        bool md5ok=(md5.length()==32);
+        for(size_t i=0; md5ok && i<32; i++){ char c=md5[i]; if(!((c>='0'&&c<='9')||(c>='a'&&c<='f'))) md5ok=false; }
+        if(!md5ok){ fwHttpErr="falta un MD5 valido (subi primero el firmware.md5)"; return; }
+        // (3) No pisar un OTA desde microSD en curso (ambos caminos comparten el objeto Update).
+        if(otaSDActiva){ fwHttpErr="hay una actualizacion por microSD en curso"; return; }
+        // (4) Un solo uploader por portal a la vez: si hay una sesion activa reciente, rechazar; si quedo colgada (>10s sin chunks), limpiarla.
+        if(Update.isRunning()){
+          if(millis()-fwUltChunkMs < 10000){ fwHttpErr="ya hay una actualizacion en curso"; return; }
+          Update.abort();
+        }
+        if(!Update.begin(UPDATE_SIZE_UNKNOWN)){ fwHttpErr=String("begin: ")+Update.errorString(); return; }
+        Update.setMD5(md5.c_str());
+        fwUltChunkMs=millis();
+        registrarNivel(1,"FW: subida por portal ("+filename+")");
+      }
+      if(fwHttpErr.length()){ if(final && Update.isRunning()) Update.abort(); return; }  // ya fallo: descartar; abortar al cerrar para no dejar Update "en curso"
+      fwUltChunkMs=millis();                                          // marca de actividad (detecta sesion colgada)
+      if(len && Update.write(data,len)!=len){ fwHttpErr=String("write: ")+Update.errorString(); Update.abort(); return; }  // abortar para que un proximo intento pueda volver a begin()
+      esp_task_wdt_reset();                                           // el grabado puede tardar: alimentar el watchdog
+      if(final){
+        if(index+len < 200000){ fwHttpErr="binario demasiado chico"; Update.abort(); }   // sanity minimo, igual que la via SD
+        else if(!Update.end(true)) fwHttpErr=String("end: ")+Update.errorString();        // incluye MD5 mismatch => descarta
+        else fwUploadCompleto=true;
+      }
+    });
   // Estado del toggle
   server.on("/api/log-estado",HTTP_GET,[](AsyncWebServerRequest*r){
     AUTH(r);
@@ -8198,6 +8347,7 @@ void mostrarErrorFW(const String& txt){
 }
 void actualizarFirmwareSD(){
   if(!sdOk){ mostrarErrorFW("sin SD"); return; }
+  if(Update.isRunning()){ mostrarErrorFW("otra actualizacion en curso"); return; }   // una subida por el portal esta usando Update
   SdLock _sd;
   if(!SD.exists("/firmware.bin")){ mostrarErrorFW("no hay /firmware.bin"); return; }
   File f=SD.open("/firmware.bin", FILE_READ);
@@ -8207,6 +8357,7 @@ void actualizarFirmwareSD(){
   u8g2.clearBuffer(); u8g2.setFont(u8g2_font_6x12_tr);
   u8g2.drawStr(0,20,"Actualizando"); u8g2.drawStr(0,36,"firmware..."); u8g2.sendBuffer();
   if(!Update.begin(sz)){ f.close(); mostrarErrorFW(String("begin: ")+Update.errorString()); return; }
+  otaSDActiva=true;   // OTA por SD activa: una subida por portal concurrente se rechaza
   // Verificacion de integridad: si hay /firmware.md5, Update rechaza la imagen si no coincide.
   if(SD.exists("/firmware.md5")){
     File m=SD.open("/firmware.md5", FILE_READ);
@@ -8223,8 +8374,8 @@ void actualizarFirmwareSD(){
   });
   size_t escrito=Update.writeStream(f);
   f.close();
-  if(escrito!=sz){ Update.abort(); mostrarErrorFW("escritura incompleta"); return; }
-  if(!Update.end(true)){ mostrarErrorFW(String("end: ")+Update.errorString()); return; }  // MD5/checksum invalido => no cambia de particion
+  if(escrito!=sz){ Update.abort(); otaSDActiva=false; mostrarErrorFW("escritura incompleta"); return; }
+  if(!Update.end(true)){ otaSDActiva=false; mostrarErrorFW(String("end: ")+Update.errorString()); return; }  // MD5/checksum invalido => no cambia de particion
   // Exito: renombrar el .bin para no re-flashear en bucle al reiniciar.
   if(SD.exists("/firmware.bin.done")) SD.remove("/firmware.bin.done");
   SD.rename("/firmware.bin", "/firmware.bin.done");
@@ -8273,21 +8424,29 @@ void loop(){
   if(recargarReglasPend){ recargarReglasPend=false; cargarReglasRAM(); }
   if(apStaCambioPend){ apStaCambioPend=false; aplicarApSimultaneo(); }   // prender/apagar AP concurrente (fuera de la tarea web)
   if(fwUpdatePend){ fwUpdatePend=false; actualizarFirmwareSD(); }         // actualizar firmware desde la SD (bloqueante, termina en reinicio)
+  if(fwHttpReboot){ fwHttpReboot=false; flushLogPend(); delay(800);   // volcar el log pendiente a la SD AHORA (el reinicio no deja que el loop lo procese despues)
+    // Cortar WiFi (AP y STA) antes de reiniciar: ya recibimos e instalamos el .bin, asi que nadie
+    // puede colarse a tocar nada en el instante del reinicio. Los servicios WiFi vuelven solos al bootear.
+    WiFi.softAPdisconnect(true); WiFi.disconnect(true,false); WiFi.mode(WIFI_OFF); delay(150);
+    ESP.restart(); }  // reinicio tras OTA por el portal (deja que la respuesta HTTP salga)
   if(flushLogReq){ flushLogReq=false; flushLogPend(); }
   // Volcado periodico del log INFO acumulado en RAM (un solo acceso SD por lote)
   if(logPendCant>0 && millis()-ultFlushLog > FLUSH_LOG_INTERVALO) flushLogPend();
   rtcDiag.fase=FASE_LOOP;
 
   // Boton BOOT (multifuncion):
-  //  - toque corto (<3s): resetea la alarma si esta enclavada (ver procesarAlarma)
+  //  - toque corto: si la alarma esta enclavada, la resetea (ver procesarAlarma); si no, y dura <=2s, dispara reglas de automatismo con disparador BOOT
+  //    (entre 2 y 3 s hay una zona muerta a proposito, para no disparar por accidente cerca de la ventana de AP+STA)
   //  - mantener 3 a 10 s y SOLTAR: activa el modo AP+STA (AP propio junto al WiFi, sin reiniciar)
   //  - mantener 13 a 20 s y SOLTAR: fuerza modo AP y reinicia (recuperar acceso sin portal)
   //  - mantener 30 a 40 s y SOLTAR: restablece credenciales admin/ESP32SNPP
   // El OLED muestra el mensaje y una cuenta atras en cada ventana; un pitido avisa
   // al abrirse cada ventana (3 s, 13 s y 30 s).
-  static uint32_t bootHoldInicio=0; static bool bootAvisoAP=false, bootAviso13=false, bootAviso30=false; static int bootUltCuenta=-1;
+  static uint32_t bootHoldInicio=0; static bool bootAvisoAP=false, bootAviso13=false, bootAviso30=false; static int bootUltCuenta=-1; static bool bootEraAlarma=false;
   if(digitalRead(BOOT_PIN)==LOW){
-    if(bootHoldInicio==0){ bootHoldInicio=millis(); bootAvisoAP=false; bootAviso13=false; bootAviso30=false; bootUltCuenta=-1; }
+    if(bootHoldInicio==0){ bootHoldInicio=millis(); bootAvisoAP=false; bootAviso13=false; bootAviso30=false; bootUltCuenta=-1;
+      // Si al apretar habia alarma sonando, el toque corto sirve para silenciar (procesarAlarma): no dispara reglas BOOT.
+      bootEraAlarma=(estadoAlarma==AL_ALARMA || alarmaEnclavada || hayAlertaIncendio()); }
     else {
       uint32_t held=millis()-bootHoldInicio;
       if(!bootAvisoAP && held>=3000){ bootAvisoAP=true; digitalWrite(BUZZER_PIN,HIGH); delay(120); digitalWrite(BUZZER_PIN,LOW); }
@@ -8315,7 +8474,13 @@ void loop(){
   } else {
     if(bootHoldInicio!=0){
       uint32_t held=millis()-bootHoldInicio;
-      if(held>=3000 && held<10000){
+      if(held<=2000){
+        // Toque corto con la alarma en reposo: dispara reglas de automatismo con disparador BOOT.
+        // Doble guarda: bootEraAlarma cubre una alerta remota activa al presionar; alarmaSilenciadaBoot
+        // cubre el caso de alarma LOCAL, que procesarAlarma() resetea antes en este mismo ciclo del loop.
+        if(!bootEraAlarma && !alarmaSilenciadaBoot) dispararReglaBoot();
+      }
+      else if(held>=3000 && held<10000){
         // Activa el modo AP+STA sin reiniciar (levanta el AP propio junto al STA).
         // El loop aplica el cambio via apStaCambioPend (igual que el boton del portal).
         cfg.apSimultaneo=true; guardarConfig(); apStaCambioPend=true;
@@ -8339,7 +8504,7 @@ void loop(){
         for(int k=0;k<3;k++){ digitalWrite(BUZZER_PIN,HIGH); delay(200); digitalWrite(BUZZER_PIN,LOW); delay(150); }  // feedback
       }
     }
-    bootHoldInicio=0; bootAvisoAP=false; bootAviso13=false; bootAviso30=false; bootUltCuenta=-1; bootOverlay=false;
+    bootHoldInicio=0; bootAvisoAP=false; bootAviso13=false; bootAviso30=false; bootUltCuenta=-1; bootOverlay=false; alarmaSilenciadaBoot=false;
   }
 
   static uint32_t ultGestHW=0;

@@ -35,7 +35,7 @@ El nombre une **Wali** (ولي, «guardián» o «protector» en árabe, con un 
 - Control por infrarrojo (aprendizaje de controles, aires por protocolo, importación).
 - Notificaciones a Telegram y ntfy.
 - Registro de eventos y explorador de la microSD.
-- Actualización de firmware por microSD (OTA), sin necesidad de reconectar el cable.
+- Actualización de firmware **por microSD** o **por el portal web** (OTA), sin reconectar el cable.
 
 > 📖 El uso detallado del portal está en el **manual de usuario** (`Manual_Wali_Link.docx`).
 
@@ -128,6 +128,23 @@ Repetí los pasos de *Compilar y cargar* de la sección 3. Útil durante el desa
 
 > **Seguridad ante fallos:** si la imagen no coincide con su MD5 o la grabación falla, el nodo **no** cambia de partición y sigue arrancando con el firmware anterior. Tras una actualización exitosa, `firmware.bin` se renombra a `firmware.bin.done` para no reinstalarlo en bucle.
 
+### Opción C — Por el portal web (sin microSD)
+
+Pensada para actualizar desde el celular sin desmontar el tablero. Por seguridad tiene estas restricciones:
+
+- Solo disponible **conectado a la red propia del nodo (AP)**, no por WiFi/router.
+- El **MD5 es obligatorio**: primero se carga el `firmware.md5` y después el `firmware.bin`.
+- **Un solo dispositivo a la vez** puede subir una actualización.
+
+Pasos:
+
+1. **Compilá** el firmware (sección 3) y **calculá su MD5** (comandos de la Opción B). Guardá la suma en un archivo de texto `firmware.md5` (solo los 32 caracteres hex).
+2. Conectate a la **red WiFi propia del nodo** y abrí el portal en `192.168.4.1`.
+3. En **Ajustes > Sistema > Actualizar firmware desde el portal**: cargá primero el `firmware.md5` y tocá **Cargar MD5**; luego elegí el `firmware.bin` y tocá **Subir e instalar**.
+4. Seguí la barra de progreso. Al terminar, el nodo verifica el MD5, corta el WiFi, se reinicia con la versión nueva y los servicios vuelven solos. **No cortes la energía durante el proceso.**
+
+> Si la subida se interrumpe (se corta la red o se cierra la página), la actualización se **cancela** y el nodo sigue con el firmware anterior; el próximo intento parte limpio.
+
 La versión instalada se muestra en el pie del portal y en la pantalla «Sistema» del OLED (formato `AAMMDD.HHMM`).
 
 ---
@@ -138,9 +155,40 @@ Este proyecto se distribuye bajo la **Licencia Pública General de GNU, versión
 
 Wali Link es un proyecto educativo. **No está certificado como sistema de detección de incendios** ni reemplaza a los equipos homologados; no debe usarse como único medio de protección de personas o bienes.
 
+### Librerías de terceros (third-party notices)
+
+Wali Link (GPLv3) incorpora librerías de código abierto, cada una bajo su propia licencia. GPLv3 es compatible con todas ellas. Los derechos de autor y las licencias pertenecen a sus respectivos proyectos:
+
+| Librería | Licencia | Proyecto |
+|---|---|---|
+| Arduino core para ESP32 | LGPL-2.1 / Apache-2.0 | https://github.com/espressif/arduino-esp32 |
+| ESPAsyncWebServer | LGPL-3.0 | https://github.com/ESP32Async/ESPAsyncWebServer |
+| AsyncTCP | LGPL-3.0 | https://github.com/ESP32Async/AsyncTCP |
+| IRremoteESP8266 | LGPL-2.1 | https://github.com/crankyoldgit/IRremoteESP8266 |
+| U8g2 | BSD-2-Clause | https://github.com/olikraus/u8g2 |
+| arduino-LoRa | MIT | https://github.com/sandeepmistry/arduino-LoRa |
+| RTClib (Adafruit) | MIT | https://github.com/adafruit/RTClib |
+| DallasTemperature | LGPL-2.1 | https://github.com/milesburton/Arduino-Temperature-Control-Library |
+| OneWire | permisiva (tipo MIT) | https://github.com/PaulStoffregen/OneWire |
+
+> Las versiones exactas de cada librería están en `platformio.ini`. Las marcas y nombres de terceros (Telegram, ntfy, etc.) pertenecen a sus dueños; su mención no implica afiliación. *"Wall-E"* es marca de Disney/Pixar: el nombre *Wali Link* solo hace un guiño y no tiene relación con ellos.
+
+**Uso de radio:** el módulo LoRa opera en 433 MHz (banda ISM). Su uso debe respetar la normativa local de radiocomunicaciones (en Paraguay, la CONATEL), incluidos los límites de potencia y de ciclo de trabajo.
+
 ---
 
-## 6. Autor
+## 6. Seguridad y privacidad
+
+- **Reportar una vulnerabilidad:** ver [`SECURITY.md`](SECURITY.md) (por ahora, vía *issues* en GitHub o GitLab).
+- **Privacidad:** Wali Link funciona de forma local, no tiene servidores propios ni telemetría. Lo que sale del nodo lo hace solo si vos lo configurás (notificaciones a Telegram/ntfy, hora por NTP). El detalle completo está en la sección «Acerca de» del portal.
+- Cambiá las **credenciales de fábrica** (`admin` / `ESP32SNPP`) en el primer uso.
+
+---
+
+## 7. Autor
 
 Desarrollado por **Jamil Mohamad Messelmani Gómez**
 Técnico Superior en Mecatrónica Industrial — SNPP, Hernandarias (Paraguay).
+
+- GitHub: https://github.com/JamilMGomez
+- GitLab: https://gitlab.com/JamilGomez
