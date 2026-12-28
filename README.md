@@ -5,12 +5,6 @@
 
 Licencia: [GPLv3](LICENSE) · Plataforma: LilyGO TTGO T3 (ESP32 + SX1278) · Firmware: PlatformIO / Arduino
 
-<!--
-  📷 IMAGEN SUGERIDA: una foto del nodo armado o una captura del portal.
-  Guardá la imagen en docs/img/ y descomentá la línea de abajo (ajustá el nombre):
--->
-<!-- ![Wali Link](docs/img/portada.png) -->
-
 <img width="1920" height="1080" alt="CollageProyecto" src="https://github.com/user-attachments/assets/d0466c25-673e-4bd9-8e69-241b11ddb44e" />
 
 
@@ -41,11 +35,6 @@ El nombre une **Wali** (ولي, «guardián» o «protector» en árabe, con un 
 
 > 📖 El uso detallado del portal está en el **manual de usuario** (`Manual_Wali_Link.docx`).
 
-<!--
-  📷 IMAGEN SUGERIDA: captura del portal (pestaña Alarma o Estado).
--->
-<!-- ![Portal web](docs/img/portal.png) -->
-
 <img width="1080" height="1080" alt="CollageScreenshots" src="https://github.com/user-attachments/assets/fedca3fd-6fb4-4221-867a-f1e723df34bd" />
 
 ---
@@ -59,11 +48,6 @@ El nombre une **Wali** (ولي, «guardián» o «protector» en árabe, con un 
 | Almacenamiento | microSD (configuración, reglas, registros y firmware OTA) |
 | Sensores | Humo (MQ-2), temperatura, llama (según el nodo) |
 | Salidas | Relé, salida auxiliar, emisor infrarrojo |
-
-<!--
-  📷 IMAGEN SUGERIDA: diagrama de pines o foto del tablero.
--->
-<!-- ![Hardware](docs/img/hardware.png) -->
 
 <img width="5476" height="5307" alt="Placa 1 - PROYECTO GENERAL ORIGINAL - Sala PLC" src="https://github.com/user-attachments/assets/e4957655-3b1d-4fec-850d-a7c92b90e3a6" />
 
@@ -79,11 +63,6 @@ El proyecto se compila con **PlatformIO** sobre **Visual Studio Code**.
 4. **Dejá que resuelva las dependencias.** En la primera compilación, PlatformIO descarga el framework de ESP32 y las librerías declaradas en `platformio.ini`. Necesitás conexión a internet solo esta vez.
 
 > El entorno de compilación (placa, framework y esquema de particiones) ya viene definido en `platformio.ini`. El esquema usado es `min_spiffs.csv`, necesario para dejar lugar a las dos particiones de aplicación que permiten la actualización OTA.
-
-<!--
-  📷 IMAGEN SUGERIDA: VS Code con la barra de PlatformIO (botones ✓ Build y → Upload).
--->
-<!-- ![PlatformIO en VS Code](docs/img/platformio.png) -->
 
 ### Compilar y cargar el firmware (primera vez, por USB)
 
