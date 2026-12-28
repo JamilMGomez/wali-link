@@ -33,7 +33,7 @@ El nombre une **Wali** (ولي, «guardián» o «protector» en árabe, con un 
 - Registro de eventos y explorador de la microSD.
 - Actualización de firmware **por microSD** o **por el portal web** (OTA), sin reconectar el cable.
 
-> 📖 El uso detallado del portal está en el **manual de usuario** (`Manual_Wali_Link.docx`).
+> 📖 El uso detallado del portal está en el **manual de usuario** [(`Manual_Wali_Link.docx`)](Manual_Wali_Link.docx).
 
 <img width="1080" height="1080" alt="CollageScreenshots" src="https://github.com/user-attachments/assets/fedca3fd-6fb4-4221-867a-f1e723df34bd" />
 
@@ -84,7 +84,7 @@ El proyecto se compila con **PlatformIO** sobre **Visual Studio Code**.
 
 ## 4. Guía de actualización
 
-Hay dos formas de actualizar el firmware. Después de la primera carga por USB, lo normal es usar la **actualización por microSD (OTA)**, que no requiere volver a conectar el cable.
+Hay tres formas de actualizar el firmware. Después de la primera carga por USB, lo normal es usar la **actualización por microSD o por el portal web (OTA)**, que no requiere volver a conectar el cable.
 
 ### Opción A — Por USB
 
@@ -166,7 +166,7 @@ Wali Link (GPLv3) incorpora librerías de código abierto, cada una bajo su prop
 
 - **Reportar una vulnerabilidad:** ver [`SECURITY.md`](SECURITY.md) (por ahora, vía *issues* en GitHub o GitLab).
 - **Privacidad:** Wali Link funciona de forma local, no tiene servidores propios ni telemetría. Lo que sale del nodo lo hace solo si vos lo configurás (notificaciones a Telegram/ntfy, hora por NTP). El detalle completo está en la sección «Acerca de» del portal.
-- Cambiá las **credenciales de fábrica** (`admin` / `ESP32SNPP`) en el primer uso.
+- Cambiá las **credenciales de fábrica** en el primer uso.
 
 ---
 
