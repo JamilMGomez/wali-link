@@ -33,7 +33,7 @@ El nombre une **Wali** (ولي, «guardián» o «protector» en árabe, con un 
 - Registro de eventos y explorador de la microSD.
 - Actualización de firmware **por microSD** o **por el portal web** (OTA), sin reconectar el cable.
 
-> 📖 El uso detallado del portal está en el **manual de usuario** [(`Manual_Wali_Link.docx`)](Manual_Wali_Link.docx).
+> 📖 El uso detallado del portal está en el **manual de usuario**: [`Manual_Wali_Link.docx`](Manual_Wali_Link.docx).
 
 <img width="1080" height="1080" alt="CollageScreenshots" src="https://github.com/user-attachments/assets/fedca3fd-6fb4-4221-867a-f1e723df34bd" />
 
