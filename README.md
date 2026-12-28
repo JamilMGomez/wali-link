@@ -1,3 +1,4 @@
+
 # Wali Link
 
 **Sistema de automatización, alarma y monitoreo para aulas y laboratorios, sobre ESP32 + LoRa 433 MHz.**
@@ -10,7 +11,8 @@ Licencia: [GPLv3](LICENSE) · Plataforma: LilyGO TTGO T3 (ESP32 + SX1278) · Fir
 -->
 <!-- ![Wali Link](docs/img/portada.png) -->
 
----
+<img width="1920" height="1080" alt="CollageProyecto" src="https://github.com/user-attachments/assets/d0466c25-673e-4bd9-8e69-241b11ddb44e" />
+
 
 ## 1. Introducción
 
@@ -44,6 +46,8 @@ El nombre une **Wali** (ولي, «guardián» o «protector» en árabe, con un 
 -->
 <!-- ![Portal web](docs/img/portal.png) -->
 
+<img width="1080" height="1080" alt="CollageScreenshots" src="https://github.com/user-attachments/assets/fedca3fd-6fb4-4221-867a-f1e723df34bd" />
+
 ---
 
 ## 2. Hardware
@@ -60,6 +64,8 @@ El nombre une **Wali** (ولي, «guardián» o «protector» en árabe, con un 
   📷 IMAGEN SUGERIDA: diagrama de pines o foto del tablero.
 -->
 <!-- ![Hardware](docs/img/hardware.png) -->
+
+<img width="5476" height="5307" alt="Placa 1 - PROYECTO GENERAL ORIGINAL - Sala PLC" src="https://github.com/user-attachments/assets/e4957655-3b1d-4fec-850d-a7c92b90e3a6" />
 
 ---
 
