@@ -91,6 +91,8 @@ const uint32_t WIFI_TIMEOUT_MS = 15000;
 #define SD_MISO 2
 #define SD_MOSI 15
 #define SD_CS 13
+#define SD_FREQ 25000000   // bus SD a 25 MHz (el ESP32 lo corre a ~20 MHz = 80/4). sdBegin() cae a 4 MHz si NO monta;
+                           // si monta pero hay "Sin SD"/lecturas raras intermitentes, el cableado no banca: bajar a 20000000/16000000
 SPIClass sdSPI(HSPI);
 
 // --- Mutex de la SD (serializa el acceso entre la tarea web y el loop) ---
@@ -108,7 +110,7 @@ struct SdLock {
 
 // Version del firmware: formato AAMMDD.HHMM (fecha/hora de la ultima modificacion).
 // Se actualiza automaticamente en cada cambio del codigo.
-#define FW_VERSION "261227.1300"
+#define FW_VERSION "261231.2210"
 const char* DIR_BASE = "/ESP32_ir-devices";
 const char* CFG_DIR  = "/ESP32_config";
 const char* CFG_PATH = "/ESP32_config/config.txt";
@@ -945,6 +947,8 @@ const char PAGINA[] PROGMEM = R"HTML(
 <style>
  /* ===== Paletas de tema (6). El azul es el :root por defecto. ===== */
  :root{--bg:#1a1a2e;--card:#16213e;--accent:#0f3460;--accent2:#533483;--hi:#e94560;--info:#9ad}
+ /* Colores semanticos de estado: iguales en todos los temas (significado). */
+ :root{--ok:#157a40;--danger:#b0322e;--warn:#c8862a;--muted:#8a8a8a;--aviso:#ee99aa}
  body[data-theme="contraste"]{--bg:#000000;--card:#0c0c0c;--accent:#1565c0;--accent2:#6a1b9a;--hi:#ffeb3b;--info:#ffffff}
  body[data-theme="verde"]{--bg:#0e1f17;--card:#13301f;--accent:#1b5e20;--accent2:#00695c;--hi:#26a69a;--info:#9fd8c0}
  body[data-theme="ambar"]{--bg:#241c10;--card:#392d14;--accent:#8a5a00;--accent2:#a15c00;--hi:#ffb300;--info:#e6cfa0}
@@ -953,35 +957,35 @@ const char PAGINA[] PROGMEM = R"HTML(
  body{font-family:sans-serif;margin:0;background:var(--bg);color:#eee}
  header{background:var(--accent);padding:14px;text-align:center;font-size:1.2em}
  .tabs{display:flex;flex-wrap:wrap;background:var(--card)}
- .tabs button{flex:1;padding:12px;background:var(--card);color:#aaa;border:none;font-size:.85em}
+ .tabs button{flex:1;padding:12px;background:var(--card);color:var(--muted);border:none;font-size:.82em}
  .tabs button.activo{background:var(--accent);color:#fff;border-bottom:3px solid var(--hi)}
  .panel{display:none;padding:16px}.panel.activo{display:block}
  /* Tope de ancho: en pantallas anchas el contenido no se estira de borde a borde,
     queda centrado y legible (evita lineas de texto larguisimas y botones muy separados). */
  /* La barra superior y las pestañas van a ancho completo (exentas del tope); solo el contenido se centra a 880px. */
  .panel, #fw-footer{max-width:880px;margin-left:auto;margin-right:auto}
- .vacio{color:#888;font-style:italic;text-align:center;margin-top:20px}
+ .vacio{color:var(--muted);font-style:italic;text-align:center;margin-top:20px}
  /* Botones de accion grandes: en movil ocupan el ancho; en pantallas anchas se topan a 420px y se centran (no se estiran de borde a borde). */
  .opcion{display:block;width:100%;max-width:420px;padding:18px;margin:10px auto;background:var(--accent);color:#fff;border:none;border-radius:8px;font-size:1em}
- .item-disp{display:block;width:100%;padding:14px;margin:6px 0;background:var(--card);color:#fff;border:1px solid var(--accent);border-radius:6px;text-align:left}
+ .item-disp{display:block;width:100%;padding:14px;margin:6px 0;background:var(--card);color:#fff;border:1px solid var(--accent);border-radius:8px;text-align:left}
  .volver{background:none;color:var(--hi);border:none;padding:6px 0;font-size:.9em}
  .dev-head{display:flex;justify-content:space-between;align-items:center;margin-top:6px}
  .dev-head span{font-size:1.1em;font-weight:bold}
- .ajustes-btn{background:var(--accent2);color:#fff;border:none;border-radius:6px;padding:8px 14px}
- .info{color:var(--info);font-size:.85em}
+ .ajustes-btn{background:var(--accent2);color:#fff;border:none;border-radius:8px;padding:10px 14px}
+ .info{color:var(--info);font-size:.82em}
  .grid{display:grid;gap:8px;margin-top:12px}
- .btn-ir{padding:16px 6px;background:var(--accent);color:#fff;border:none;border-radius:6px;font-size:.82em}
+ .btn-ir{padding:16px 6px;background:var(--accent);color:#fff;border:none;border-radius:8px;font-size:.82em}
  .btn-ir:active{background:var(--hi)}
- .estado-grande{padding:20px;border-radius:40px;text-align:center;font-size:1.3em;font-weight:bold;margin:14px 0;border:3px solid rgba(255,255,255,0.2)} .est-on{background:#1b5e20;color:#fff}
- .est-off{background:#8b1a1a;color:#fff}
+ .estado-grande{padding:20px;border-radius:40px;text-align:center;font-size:1.2em;font-weight:bold;margin:14px 0;border:3px solid rgba(255,255,255,0.2)} .est-on{background:var(--ok);color:#fff}
+ .est-off{background:var(--danger);color:#fff}
   .chip{padding:3px 8px;border-radius:12px;font-size:12px;color:#fff;font-weight:bold;border:1px solid rgba(255,255,255,0.35)}
  .chip-gris{background:#444}
- .chip-verde{background:#1b5e20}
- .chip-amarillo{background:#8a6d3b}
- .chip-rojo{background:#8b1a1a}
+ .chip-verde{background:var(--ok)}
+ .chip-amarillo{background:#9c7a1a}
+ .chip-rojo{background:var(--danger)}
  .chip-azul{background:#1565c0}
  .chip-msg{background:var(--hi)}
- .chip-naranja{background:#c47f2a}
+ .chip-naranja{background:#cf6412}
  .barra-item{color:#cde;font-size:13px}
  .barra-msg{background:var(--hi);color:#fff;padding:2px 7px;border-radius:10px;font-size:12px;font-weight:bold}
  /* estilo de lista de dispositivos en ajustes */
@@ -992,7 +996,7 @@ const char PAGINA[] PROGMEM = R"HTML(
   gap:8px;
   background:var(--card);
   border:1px solid var(--accent);
-  border-radius:6px;
+  border-radius:8px;
   padding:10px;
   margin:6px 0;
   box-sizing:border-box;
@@ -1023,7 +1027,7 @@ const char PAGINA[] PROGMEM = R"HTML(
  .aj-sec{border:1px solid var(--accent);border-radius:8px;margin:8px 0;background:var(--bg);overflow:hidden}
  .aj-sec>summary{padding:12px 14px;cursor:pointer;font-weight:bold;color:var(--info);list-style:none;user-select:none;background:var(--card)}
  .aj-sec>summary::-webkit-details-marker{display:none}
- .aj-sec>summary::before{content:'\25B6  ';font-size:.8em}
+ .aj-sec>summary::before{content:'\25B6  ';font-size:.82em}
  .aj-sec[open]>summary::before{content:'\25BC  '}
  .aj-sec[open]>summary{border-bottom:1px solid var(--accent);background:#1a2a4a}
  .aj-body{padding:10px 14px 14px 14px}
@@ -1032,7 +1036,7 @@ const char PAGINA[] PROGMEM = R"HTML(
  .aj-body .fila-item{box-sizing:border-box}
  /* ===== Diagrama de pines (tablero HTML) ===== */
  .diag-board{max-width:600px;margin:0 auto;font-size:.82em}
- .diag-top,.diag-bot{text-align:center;color:var(--info);font-size:.8em;letter-spacing:2px;padding:4px;opacity:.8}
+ .diag-top,.diag-bot{text-align:center;color:var(--info);font-size:.82em;letter-spacing:2px;padding:4px;opacity:.8}
  .diag-rowarea{display:flex;align-items:stretch;justify-content:center}
  .diag-col{display:flex;flex-direction:column;gap:5px;padding:6px 0}
  .diag-left{align-items:flex-end}
@@ -1050,7 +1054,7 @@ const char PAGINA[] PROGMEM = R"HTML(
  .dg-dot.ir{background:#9b59b6}
  .dg-dot.aut{background:#e6a23c}
  .dg-dot.na{background:transparent;border:1px solid #666}
- .diag-legend{display:flex;flex-wrap:wrap;gap:10px 14px;justify-content:center;margin-top:12px;font-size:.8em;color:var(--info)}
+ .diag-legend{display:flex;flex-wrap:wrap;gap:10px 14px;justify-content:center;margin-top:12px;font-size:.82em;color:var(--info)}
  .diag-legend span{display:inline-flex;align-items:center;gap:5px}
 </style></head><body>
 <header id="barra" style="display:flex;justify-content:space-between;align-items:center;padding:6px 10px;font-size:13px;white-space:nowrap;overflow:hidden">
@@ -1081,7 +1085,7 @@ const char PAGINA[] PROGMEM = R"HTML(
   <div id="lista-disp">Cargando...</div>
   <div id="sep-incompletos" style="display:none">
    <hr style="border-color:var(--accent2);margin:18px 0 8px">
-   <p style="color:#e9a; font-size:.9em; margin:4px 0">Incompletos</p>
+   <p style="color:var(--aviso); font-size:.9em; margin:4px 0">Incompletos</p>
    <div id="lista-incompletos"></div>
   </div>
  </div>
@@ -1153,7 +1157,7 @@ const char PAGINA[] PROGMEM = R"HTML(
  <div id="alarma-estado" class="estado-grande est-on">Cargando...</div>
  <button class="opcion" id="btn-alarma" onclick="toggleAlarma()">Cargando...</button>
  <div id="alarma-acc-off" style="display:none;margin-top:8px">
-  <button class="opcion" style="background:#a33" onclick="alarmaReset()">Silenciar / Resetear alarma</button>
+  <button class="opcion" style="background:var(--warn);color:#000" onclick="alarmaReset()">Silenciar / Resetear alarma</button>
  </div>
  <div id="alarma-sensores" style="display:none">
   <hr style="border-color:var(--accent2);margin:14px 0">
@@ -1164,10 +1168,9 @@ const char PAGINA[] PROGMEM = R"HTML(
   <p class="info" id="sens-temp">Temp: --</p>
   <p class="info" id="sens-est">Estado: --</p>
   <div class="opciones-grid">
-   <button class="opcion" style="background:#a33" onclick="alarmaReset()">Silenciar / Resetear</button>
-   <button class="opcion" style="background:#e6a23c;color:#000" onclick="alarmaPrueba()">Probar alarma</button>
-   <button class="opcion" style="background:#8a6d3b;color:#fff" onclick="alarmaSnooze(15)">Silenciar 15 min</button>
-   <button class="opcion" style="background:#8a6d3b;color:#fff" onclick="alarmaSnooze(60)">Silenciar 1 hora</button>
+   <button class="opcion" style="background:var(--warn);color:#000" onclick="alarmaReset()">Silenciar / Resetear</button>
+   <button class="opcion" style="background:var(--accent)" onclick="alarmaPrueba()">Probar alarma</button>
+   <button class="opcion" id="btn-snooze" style="background:var(--accent2)" onclick="snoozeCiclo()">Silenciado temporizado</button>
   </div>
   <details class="aj-sec" id="recal-sec" style="margin-top:14px"><summary>Recalibrar sensores</summary>
   <div class="aj-body">
@@ -1178,7 +1181,7 @@ const char PAGINA[] PROGMEM = R"HTML(
     <b class="info">Valores fijos de alarma</b>
     <button class="ajustes-btn" id="cal-fijo-btn" onclick="toggleCalFijo()">--</button>
    </div>
-   <p class="info" style="font-size:.8em">Dispara cuando el valor del sensor supera estos numeros.</p>
+   <p class="info" style="font-size:.82em">Dispara cuando el valor del sensor supera estos numeros.</p>
    <div style="display:flex;gap:8px;flex-wrap:wrap">
     <label class="info" style="flex:1">Pre-alarma<br><input type="number" id="cal-humo-pre" min="0" max="4095" style="width:95%;padding:6px"></label>
     <label class="info" style="flex:1">Alarma total<br><input type="number" id="cal-humo-alarm" min="0" max="4095" style="width:95%;padding:6px"></label>
@@ -1188,13 +1191,13 @@ const char PAGINA[] PROGMEM = R"HTML(
     <b class="info">Umbral de saltos repentinos</b>
     <button class="ajustes-btn" id="cal-salto-btn" onclick="toggleCalSalto()">--</button>
    </div>
-   <p class="info" style="font-size:.8em">Dispara por el aumento brusco respecto al nivel reciente.</p>
+   <p class="info" style="font-size:.82em">Dispara por el aumento brusco respecto al nivel reciente.</p>
    <div style="display:flex;gap:8px;flex-wrap:wrap">
     <label class="info" style="flex:1">Salto pre-alarma<br><input type="number" id="cal-salto-pre" min="1" max="4095" style="width:95%;padding:6px"></label>
     <label class="info" style="flex:1">Salto alarma<br><input type="number" id="cal-salto-alarm" min="1" max="4095" style="width:95%;padding:6px"></label>
     <label class="info" style="flex:1">Tiempo (s)<br><input type="number" id="cal-salto-seg" min="1" max="120" style="width:95%;padding:6px"></label>
    </div>
-   <p class="info" style="font-size:.8em;color:#e9a">Si ambos modos quedan en OFF, el sensor de humo se desactiva.</p>
+   <p class="info" style="font-size:.82em;color:var(--aviso)">Si ambos modos quedan en OFF, el sensor de humo se desactiva.</p>
 
    <hr style="border-color:var(--accent2);margin:12px 0">
    <p class="info" style="margin-top:12px"><b>Temperatura (sensor DS18B20, &deg;C)</b></p>
@@ -1202,7 +1205,7 @@ const char PAGINA[] PROGMEM = R"HTML(
     <label class="info" style="flex:1">Pre-alarma<br><input type="number" id="cal-temp-pre" step="0.5" style="width:95%;padding:6px"></label>
     <label class="info" style="flex:1">Alarma total<br><input type="number" id="cal-temp-alarm" step="0.5" style="width:95%;padding:6px"></label>
    </div>
-   <button class="opcion" style="background:#2a7;margin-top:14px" onclick="guardarUmbrales()">Guardar umbrales</button>
+   <button class="opcion" style="background:var(--ok);margin-top:14px" onclick="guardarUmbrales()">Guardar Valores</button>
   </div></details>
   <div id="hist-alarma" style="margin-top:14px"></div>
   </div>
@@ -1271,7 +1274,7 @@ const char PAGINA[] PROGMEM = R"HTML(
   </select>
   <div id="rg-acc-campos" style="margin-top:8px"></div>
 
-  <button class="opcion" style="background:#2a7;margin-top:16px" onclick="guardarRegla()">Guardar regla</button>
+  <button class="opcion" style="background:var(--ok);margin-top:16px" onclick="guardarRegla()">Guardar regla</button>
  </div>
 </div>
 
@@ -1282,9 +1285,9 @@ const char PAGINA[] PROGMEM = R"HTML(
  <!-- Chat -->
  <div style="display:flex;justify-content:space-between;align-items:center">
   <b>Chat</b>
-  <button class="ajustes-btn" style="background:#8b1a1a;margin:0" onclick="borrarChat()">Borrar chat</button>
+  <button class="ajustes-btn" style="background:var(--danger);margin:0" onclick="borrarChat()">Borrar chat</button>
  </div>
- <div id="com-chat" style="max-height:200px;overflow-y:auto;background:#0d1117;border-radius:6px;padding:8px;margin:6px 0">Cargando...</div>
+ <div id="com-chat" style="max-height:200px;overflow-y:auto;background:var(--card);border:1px solid var(--accent);border-radius:8px;padding:8px;margin:6px 0">Cargando...</div>
  <!-- 2. Enviar mensaje -->
  <hr style="border-color:var(--accent2)">
  <b>Enviar mensaje</b>
@@ -1303,7 +1306,7 @@ const char PAGINA[] PROGMEM = R"HTML(
  <button class="ajustes-btn" onclick="agregarComando()">+ Anadir comando</button>
  <hr style="border-color:var(--accent2)">
  <b>Eventos</b>
- <div id="com-eventos-lista" style="max-height:120px;overflow-y:auto;background:var(--card);border-radius:6px;padding:8px;margin:6px 0">--</div>
+ <div id="com-eventos-lista" style="max-height:120px;overflow-y:auto;background:var(--card);border:1px solid var(--accent);border-radius:8px;padding:8px;margin:6px 0">--</div>
 </div>
 
 <div class="panel">
@@ -1320,13 +1323,13 @@ const char PAGINA[] PROGMEM = R"HTML(
  </div></details>
  <details class="aj-sec"><summary>Parametros de radio LoRa</summary>
  <div class="aj-body">
- <p class="info" style="color:#e9a">Atencion: todos los nodos de la red deben tener el mismo Spreading Factor y el mismo Token, o dejaran de comunicarse.</p>
+ <p class="info" style="color:var(--aviso)">Atencion: todos los nodos de la red deben tener el mismo Spreading Factor y el mismo Token, o dejaran de comunicarse.</p>
  <p class="info">Spreading Factor (6-12):</p>
  <input id="lora-sf" type="number" min="6" max="12" style="width:70px;padding:6px">
  <button class="ajustes-btn" onclick="guardarSF()">Guardar SF</button>
  <p class="info" style="margin-top:8px">Token (clave compartida):</p>
  <input id="lora-token" style="width:50%;padding:6px" placeholder="Token">
- <p class="info" style="margin-top:4px;font-size:.8em">El token guardado se muestra 15 s al abrir Ajustes y luego se oculta. Escribí uno nuevo para cambiarlo.</p>
+ <p class="info" style="margin-top:4px;font-size:.82em">El token guardado se muestra 15 s al abrir Ajustes y luego se oculta. Escribí uno nuevo para cambiarlo.</p>
  <button class="ajustes-btn" onclick="guardarToken()">Guardar token</button>
  <button class="ajustes-btn" onclick="generarToken()">Generar</button>
  <hr style="border-color:var(--accent2);margin:14px 0">
@@ -1342,11 +1345,11 @@ const char PAGINA[] PROGMEM = R"HTML(
  <p class="info" style="margin-top:8px">Nueva clave:</p>
  <input id="cred-pass" type="password" maxlength="32" style="width:60%;padding:6px" placeholder="nueva clave">
  <div style="margin-top:10px">
-  <button class="ajustes-btn" style="background:#2a7" onclick="guardarCredenciales()">Guardar credenciales</button>
+  <button class="ajustes-btn" style="background:var(--ok)" onclick="guardarCredenciales()">Guardar credenciales</button>
   <button class="ajustes-btn" onclick="ayudaCredenciales()">Ayuda</button>
  </div>
- <p class="info" style="color:#e9a;margin-top:6px">Al cambiarlas, el navegador te pedira iniciar sesion de nuevo con las nuevas credenciales.</p>
- <div id="cred-ayuda" style="display:none;margin-top:8px;background:var(--card);border:1px solid var(--accent);border-radius:6px;padding:10px">
+ <p class="info" style="color:var(--aviso);margin-top:6px">Al cambiarlas, el navegador te pedira iniciar sesion de nuevo con las nuevas credenciales.</p>
+ <div id="cred-ayuda" style="display:none;margin-top:8px;background:var(--card);border:1px solid var(--accent);border-radius:8px;padding:10px">
   <p class="info"><b>Si olvidaste la clave</b>, hay dos formas de volver a <b>admin / ESP32SNPP</b>:</p>
   <p class="info">1. Manten presionado el boton <b>BOOT</b> del nodo <b>entre 30 y 40 segundos</b> y soltalo (a los 30 s suena un bip de aviso; al soltar, 3 bips confirman el reseteo).</p>
   <p class="info">2. En la raiz (/) de la microSD crea un archivo <b>ResetPass.txt</b> con el contenido <b>1</b>, insertala (o reinicia el nodo). Se restauran las credenciales y el archivo se borra solo.</p>
@@ -1367,7 +1370,7 @@ const char PAGINA[] PROGMEM = R"HTML(
  <div id="wifi-lista-guardadas"></div>
   <button class="ajustes-btn" id="btn-forzar-ap" onclick="toggleForzarAP()">Forzar AP</button>
   <button class="ajustes-btn" id="btn-apsta" onclick="toggleApSta()">AP+STA</button>
-  <p class="info" style="font-size:.85em;color:var(--info);margin-top:6px"><b>AP:</b> Access Point. Establece un punto de acceso para acceder directamente al portal sin conexion a red.<br><b>AP+STA:</b> Conexion a red y punto de acceso al mismo tiempo. Util si el router aisla los dispositivos. Detalle: el AP usa el mismo canal que el WiFi, ergo, baja la calidad de senal.</p>
+  <p class="info" style="font-size:.82em;color:var(--info);margin-top:6px"><b>AP:</b> Access Point. Establece un punto de acceso para acceder directamente al portal sin conexion a red.<br><b>AP+STA:</b> Conexion a red y punto de acceso al mismo tiempo. Util si el router aisla los dispositivos. Detalle: el AP usa el mismo canal que el WiFi, ergo, baja la calidad de senal.</p>
  </div>
  </div>
  <div id="wifi-config-panel" style="display:none"></div>
@@ -1392,14 +1395,14 @@ const char PAGINA[] PROGMEM = R"HTML(
  <div style="margin:8px 0">
   <button class="ajustes-btn" id="det-btn" onclick="toggleDeteccion()">Cargando...</button>
   <p class="info">Detección Local: lectura de sensores de humo, temperatura y fuego propios.</p>
-  <p class="info" style="color:#e9a">Desactive este apartado solo si no instaló ningún sensor contra incendios. La alerta remota (por LoRa) sigue funcionando.</p>
+  <p class="info" style="color:var(--aviso)">Desactive este apartado solo si no instaló ningún sensor contra incendios. La alerta remota (por LoRa) sigue funcionando.</p>
  </div>
  </div></details>
  <details class="aj-sec"><summary>Servicios de notificacion externos</summary>
  <div class="aj-body">
  <div class="dev-head"><span>Notificaciones</span>
   <button class="ajustes-btn" onclick="verAyudaNtfy()">Ayuda</button></div>
-  <div id="ntfy-ayuda" style="display:none;background:var(--card);border:1px solid var(--accent);padding:12px;border-radius:6px;margin-top:10px">
+  <div id="ntfy-ayuda" style="display:none;background:var(--card);border:1px solid var(--accent);padding:12px;border-radius:8px;margin-top:10px">
   <h4>Como funciona ntfy</h4>
   <p class="info">ntfy es un servicio de notificaciones open source. Funciona con "topicos":</p>
   <p class="info">1. Elegis un nombre de topico (secreto, largo y dificil de adivinar, como una contrasena).</p>
@@ -1426,19 +1429,19 @@ const char PAGINA[] PROGMEM = R"HTML(
  <p class="info" style="margin-top:8px"><label><input type="checkbox" id="ntfy-https"> Cifrado HTTPS</label></p>
  <div style="margin-top:10px">
   <button class="ajustes-btn" onclick="guardarNtfy()">Guardar</button>
-  <button class="ajustes-btn" style="background:#2a7" onclick="probarNtfy()">Probar notificacion</button>
+  <button class="ajustes-btn" style="background:var(--ok)" onclick="probarNtfy()">Probar notificacion</button>
  </div>
  <br>
  <p class="info" style="margin-top:8px"><b>Telegram</b></p>
  <label class="info"><input type="checkbox" id="tg-activo"> Activar notificaciones Telegram</label>
  <p class="info" style="margin-top:8px">Token del bot:</p>
  <input id="tg-token" style="width:90%;padding:6px" placeholder="123456789:AAH...">
- <p class="info" style="margin-top:4px;font-size:.8em">El token guardado se muestra 15 s al abrir Ajustes y luego se oculta. Escribí uno nuevo para cambiarlo.</p>
+ <p class="info" style="margin-top:4px;font-size:.82em">El token guardado se muestra 15 s al abrir Ajustes y luego se oculta. Escribí uno nuevo para cambiarlo.</p>
  <p class="info">Chat ID (tuyo o del grupo):</p>
  <input id="tg-chatid" style="width:60%;padding:6px" placeholder="-100123456789">
  <div style="margin-top:10px">
   <button class="ajustes-btn" onclick="guardarTg()">Guardar</button>
-  <button class="ajustes-btn" style="background:#2a7" onclick="probarTg()">Probar notificacion</button>
+  <button class="ajustes-btn" style="background:var(--ok)" onclick="probarTg()">Probar notificacion</button>
  </div>
  </div></details>
  <details class="aj-sec"><summary>Pantalla OLED</summary>
@@ -1494,12 +1497,12 @@ const char PAGINA[] PROGMEM = R"HTML(
  </div></details>
  <details class="aj-sec"><summary>Sistema</summary>
  <div class="aj-body">
- <button class="opcion" style="background:#2a7" onclick="reiniciarNodo()">Reiniciar</button>
+ <button class="opcion" style="background:var(--ok)" onclick="reiniciarNodo()">Reiniciar</button>
  <hr style="border-color:var(--accent2);margin:24px 0">
  <p class="info" style="margin:0 0 4px"><b>Actualizar firmware desde microSD</b></p>
- <p class="info" style="margin:0 0 8px">Copia <code>firmware.bin</code> a la raiz de la microSD (y, recomendado, <code>firmware.md5</code> con su suma MD5). Luego comproba e instala. No cortes la energia durante el proceso.</p>
+ <p class="info" style="margin:0 0 8px">Copia <code>firmware.bin</code> y <code>firmware.md5</code> (con su suma MD5) a la raiz de la microSD. El <b>MD5 es obligatorio</b>: sin el no se instala. Luego comproba e instala. No cortes la energia durante el proceso.</p>
  <button class="ajustes-btn" style="display:block;margin:0 0 10px" onclick="fwComprobar()">Comprobar firmware en SD</button>
- <button class="ajustes-btn" id="btn-fw-inst" style="display:block;background:#8b1a1a;margin:0 0 4px" onclick="fwInstalar()" disabled>Instalar actualizacion</button>
+ <button class="ajustes-btn" id="btn-fw-inst" style="display:block;background:var(--danger);margin:0 0 4px" onclick="fwInstalar()" disabled>Instalar actualizacion</button>
  <p id="fw-estado" class="info"></p>
  <hr style="border-color:var(--accent2);margin:24px 0">
  <p class="info" style="margin:0 0 4px"><b>Actualizar firmware desde el portal</b></p>
@@ -1510,13 +1513,13 @@ const char PAGINA[] PROGMEM = R"HTML(
  <div id="fw-bin-box" style="display:none">
   <p class="info" style="margin:0 0 4px">2) Archivo firmware.bin:</p>
   <input type="file" id="fw-file" accept=".bin" style="display:block;margin:0 0 10px">
-  <button class="ajustes-btn" id="btn-fw-up" style="display:block;background:#8b1a1a;margin:0 0 4px" onclick="fwSubir()">Subir e instalar</button>
+  <button class="ajustes-btn" id="btn-fw-up" style="display:block;background:var(--danger);margin:0 0 4px" onclick="fwSubir()">Subir e instalar</button>
  </div>
  <div id="fw-up-bar" style="display:none;height:10px;background:var(--accent2);border-radius:5px;overflow:hidden;margin:6px 0"><div id="fw-up-fill" style="height:100%;width:0;background:var(--accent)"></div></div>
  <p id="fw-up-estado" class="info"></p>
- <hr style="border-color:var(--hi);margin:24px 0">
- <button class="opcion" style="background:#8b1a1a" onclick="resetTotal()">Resetear TODAS las configuraciones</button>
- <p class="info" style="color:#e9a">Borra toda la configuracion, dispositivos, reglas y deja el sistema de fabrica.</p>
+ <hr style="border-color:var(--accent2);margin:24px 0">
+ <button class="opcion" style="background:var(--danger)" onclick="resetTotal()">Resetear TODAS las configuraciones</button>
+ <p class="info" style="color:var(--aviso)">Borra toda la configuracion, dispositivos, reglas y deja el sistema de fabrica.</p>
  </div></details>
  <details class="aj-sec"><summary>Acerca de</summary>
  <div class="aj-body">
@@ -1562,7 +1565,8 @@ const char PAGINA[] PROGMEM = R"HTML(
   - Ing. Marcelo Velázquez<br>
   - Ing. Gaspar Rodríguez<br>
   - Ing. Vicente Monges<br>
-  - Lic. Msc. Fátima Meza Varela
+  - Lic. Msc. Fátima Meza Varela<br>
+  - Roberto Vega
   </p>
 
   <p class="info" style="margin-top:16px;color:var(--info)">Proyectado para el Servicio Nacional de Promocion Profesional (SNPP) de Hernandarias, Paraguay por el curso Tecnico Superior en Mecatronica Industrial promo 2026.</p>
@@ -1577,11 +1581,11 @@ const char PAGINA[] PROGMEM = R"HTML(
  <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin:8px 0;flex-wrap:wrap">
   <button class="ajustes-btn" id="log-toggle-btn" onclick="toggleLog()">Cargando...</button>
   <button class="ajustes-btn" id="debug-toggle-btn" onclick="toggleDebug()">Cargando...</button>
-  <button class="ajustes-btn" style="background:#2a7" onclick="descargarLog()">Descargar</button>
+  <button class="ajustes-btn" style="background:var(--ok)" onclick="descargarLog()">Descargar</button>
  </div>
- <p class="info" style="font-size:.8em">El "Monitor serie" controla si el nodo envia mensajes por USB al monitor de la IDE (modo debug). Apagarlo no afecta este registro.</p>
+ <p class="info" style="font-size:.82em">El "Monitor serie" controla si el nodo envia mensajes por USB al monitor de la IDE (modo debug). Apagarlo no afecta este registro.</p>
  <p class="info" id="log-info"></p>
- <pre id="log-caja" style="background:#0d1117;color:var(--info);padding:10px;height:280px;overflow-y:scroll;font-size:.75em;white-space:pre-wrap;border-radius:6px">Cargando...</pre>
+ <pre id="log-caja" style="background:var(--card);color:var(--info);padding:10px;height:280px;overflow-y:scroll;font-size:.72em;white-space:pre-wrap;border:1px solid var(--accent);border-radius:8px">Cargando...</pre>
  <button class="opcion" onclick="cargarLog()">Actualizar</button>
  <hr style="border-color:var(--accent2);margin:18px 0">
  <h3 style="margin:0 0 6px">Diagrama</h3>
@@ -1614,7 +1618,7 @@ const char PAGINA[] PROGMEM = R"HTML(
   </p>
 
   <p class="info" style="margin-top:12px"><b>Esquema del sensor de humo MQ-2</b></p>
-  <pre style="overflow-x:auto;background:var(--card);padding:8px;border-radius:6px;font-size:12px;line-height:1.35">   MQ-2 (modulo)          ESP32
+  <pre style="overflow-x:auto;background:var(--card);padding:8px;border-radius:8px;font-size:12px;line-height:1.35">   MQ-2 (modulo)          ESP32
   +-----------+
   |    VCC    |---------- 5V
   |    GND    |---------- GND
@@ -1625,7 +1629,7 @@ const char PAGINA[] PROGMEM = R"HTML(
   resistivo para no superar 3.3V en la entrada del ADC.</pre>
 
   <p class="info" style="margin-top:12px"><b>Esquema del sensor de temperatura DS18B20</b></p>
-  <pre style="overflow-x:auto;background:var(--card);padding:8px;border-radius:6px;font-size:12px;line-height:1.35">   DS18B20              ESP32
+  <pre style="overflow-x:auto;background:var(--card);padding:8px;border-radius:8px;font-size:12px;line-height:1.35">   DS18B20              ESP32
   +----------+
   |   VDD    |---------- 3V3 ----+
   |   DATA   |---------- GPIO4 --+--[ 4.7k ]--- 3V3
@@ -1641,7 +1645,7 @@ const char PAGINA[] PROGMEM = R"HTML(
  </div></details>
 </div>
 
-<p id="fw-footer" class="info" style="text-align:center;color:#888;font-size:.85em;padding:14px 16px 20px">Desarrollado por Jamil Messelmani Gomez</p>
+<p id="fw-footer" class="info" style="text-align:center;color:var(--muted);font-size:.82em;padding:14px 16px 20px">Desarrollado por Jamil Messelmani Gomez</p>
 
 <script>
  // Escape para HTML (texto y atributos): neutraliza XSS en innerHTML
@@ -1666,7 +1670,7 @@ const char PAGINA[] PROGMEM = R"HTML(
    if(btn){ btn.style.background=''; btn.textContent='Buscar por recepcion IR'; }
   } else {
    r.style.display='block';
-   if(btn){ btn.style.background='#2a7'; btn.textContent='Recepcion IR (abierto)'; }
+   if(btn){ btn.style.background='var(--ok)'; btn.textContent='Recepcion IR (abierto)'; }
   }
  }
  function irInicio(){irShow(irHome);}
@@ -1683,24 +1687,29 @@ const char PAGINA[] PROGMEM = R"HTML(
    const nota=document.getElementById('alarma-nota');
    const sens=document.getElementById('alarma-sensores');
    if(d.activa){
-    btn.textContent='Desactivar alarma'; btn.style.background='#8b1a1a';
+    btn.textContent='Desactivar alarma'; btn.style.background='var(--danger)';
     // Alerta(s) de incendio informada(s) por OTRO(S) nodo(s) via LoRa
     const listaAl = (d.alertas && d.alertas.length) ? d.alertas.join(', ') : '';
-    const remoto = (d.alerta_remota && listaAl) ? '<div style="color:#fff;background:#8b1a1a;padding:6px 10px;border-radius:6px;margin:6px 0;font-weight:700">🔥 Incendio reportado por: '+listaAl+' (por LoRa)</div>' : '';
+    const remoto = (d.alerta_remota && listaAl) ? '<div style="color:#fff;background:var(--danger);padding:6px 10px;border-radius:8px;margin:6px 0;font-weight:700">🔥 Incendio reportado por: '+listaAl+' (por LoRa)</div>' : '';
     // Sensores en vivo: solo si la deteccion local esta activa
     sens.style.display = d.deteccion ? 'block' : 'none';
     // Con deteccion local OFF el bloque de sensores (que trae el boton Silenciar) se
     // oculta, asi que mostramos un boton de silenciar/resetear aparte para ese caso.
     document.getElementById('alarma-acc-off').style.display = d.deteccion ? 'none' : 'block';
+    // Sincroniza el silenciado temporizado con el estado del nodo (reload / otro dispositivo).
+    // Re-alinea si la diferencia supera ~90s: refleja cambios hechos por el nodo u otra pestana.
+    if(d.snooze_min>0){ const se=Date.now()+d.snooze_min*60000; if(Math.abs(se-snoozeEnd)>90000){ snoozeEnd=se; snoozeSet = d.snooze_min>30?60:(d.snooze_min>15?30:15); } }
+    else { snoozeEnd=0; snoozeSet=0; }
+    pintarSnooze();
     if(d.deteccion){
      nota.innerHTML = remoto;
     } else {
-     nota.innerHTML = remoto || '<span style="color:#e9a">Deteccion local desactivada. Solo alerta remota activa.</span>';
+     nota.innerHTML = remoto || '<span style="color:var(--aviso)">Deteccion local desactivada. Solo alerta remota activa.</span>';
     }
     // estado grande: incendio local > incendio remoto > prealarma > vigilando
     if(d.estado==='alarma'){ est.textContent='** INCENDIO **'; est.className='estado-grande est-off'; }
     else if(d.alerta_remota){ est.textContent='** INCENDIO remoto **'; est.className='estado-grande est-off'; }
-    else if(d.estado==='prealarma'){ est.textContent='Pre-alarma'; est.className='estado-grande'; est.style.background='#e6a23c'; est.style.color='#000'; }
+    else if(d.estado==='prealarma'){ est.textContent='Pre-alarma'; est.className='estado-grande'; est.style.background='var(--warn)'; est.style.color='#000'; }
     else { est.textContent='Vigilando'; est.className='estado-grande est-on'; }
     if(d.deteccion){
      if(!d.humo_activo) document.getElementById('sens-humo').textContent='Humo: OFF';
@@ -1723,7 +1732,7 @@ const char PAGINA[] PROGMEM = R"HTML(
     }
     } else {
     est.textContent='Alarma: DESACTIVADA'; est.className='estado-grande est-off';
-    btn.textContent='Activar alarma'; btn.style.background='#1b5e20';
+    btn.textContent='Activar alarma'; btn.style.background='var(--ok)';
     nota.innerHTML='<b style="color:var(--hi)">Atencion: la proteccion contra incendios esta apagada.</b>';
     sens.style.display='none';
     document.getElementById('alarma-acc-off').style.display='none';
@@ -1733,7 +1742,7 @@ const char PAGINA[] PROGMEM = R"HTML(
    if(hc){
     if(d.hist && d.hist.length){
      let h='<b class="info">Historial de alarmas (ultimas '+d.hist.length+')</b>';
-     h+='<table style="width:100%;border-collapse:collapse;margin-top:6px;font-size:.85em">';
+     h+='<table style="width:100%;border-collapse:collapse;margin-top:6px;font-size:.82em">';
      d.hist.forEach(function(e){
       h+='<tr><td style="padding:3px 6px;border-bottom:1px solid var(--accent2);white-space:nowrap">'+e.ts+'</td>'
         +'<td style="padding:3px 6px;border-bottom:1px solid var(--accent2)">'+esc(e.razon)+'</td></tr>';
@@ -1746,9 +1755,9 @@ const char PAGINA[] PROGMEM = R"HTML(
  }
  // No pisar el campo mientras el usuario lo edita
  function setCal(id,v){ const el=document.getElementById(id); if(el && document.activeElement!==el) el.value=v; }
- // Estado ON/OFF de los dos modos de humo (se guardan al pulsar "Guardar umbrales")
+ // Estado ON/OFF de los dos modos de humo (se guardan al pulsar "Guardar Valores")
  let calFijoOn=true, calSaltoOn=false;
- function renderCalBtn(id,on){ const b=document.getElementById(id); if(!b) return; b.textContent=on?'ON':'OFF'; b.style.background=on?'#1b5e20':'#8b1a1a'; }
+ function renderCalBtn(id,on){ const b=document.getElementById(id); if(!b) return; b.textContent=on?'ON':'OFF'; b.style.background=on?'var(--ok)':'var(--danger)'; }
  function toggleCalFijo(){ calFijoOn=!calFijoOn; renderCalBtn('cal-fijo-btn',calFijoOn); }
  function toggleCalSalto(){ calSaltoOn=!calSaltoOn; renderCalBtn('cal-salto-btn',calSaltoOn); }
  async function guardarUmbrales(){
@@ -1780,7 +1789,7 @@ const char PAGINA[] PROGMEM = R"HTML(
  function toggleHold(){
   holdRefresco=!holdRefresco;
   document.getElementById('btn-hold').textContent = holdRefresco?'Reanudar':'Hold';
-  document.getElementById('btn-hold').style.background = holdRefresco?'#8b1a1a':'var(--accent2)';
+  document.getElementById('btn-hold').style.background = holdRefresco?'var(--danger)':'var(--accent2)';
  }
  // Refresco automatico cada 3s cuando la pestana Alarma esta activa
  function iniciarRefrescoAlarma(){
@@ -1791,10 +1800,23 @@ const char PAGINA[] PROGMEM = R"HTML(
   },3000);
  }
 
- async function alarmaSnooze(min){
+ // Silenciado temporizado: un solo boton que cicla 0->15->30->60->0 min con cuenta atras.
+ let snoozeEnd=0;  // timestamp ms de fin del silenciado (0 = inactivo)
+ let snoozeSet=0;  // minutos comandados (0/15/30/60): el ciclo avanza por toques, no por tiempo restante
+ function pintarSnooze(){
+  const b=document.getElementById('btn-snooze'); if(!b) return;
+  const rem=snoozeEnd-Date.now();
+  if(rem>0){ b.textContent='Silenciado: '+Math.ceil(rem/60000)+' min'; b.style.background='var(--warn)'; b.style.color='#000'; b.style.border='2px solid var(--hi)'; }
+  else { snoozeEnd=0; snoozeSet=0; b.textContent='Silenciado temporizado'; b.style.background='var(--accent2)'; b.style.color='#fff'; b.style.border='none'; }
+ }
+ setInterval(pintarSnooze,1000);
+ async function snoozeCiclo(){
+  const min = snoozeSet===0?15 : snoozeSet===15?30 : snoozeSet===30?60 : 0;   // siguiente paso del ciclo (por toques)
   const r=await (await fetch('/api/alarma-snooze?min='+min)).json();
-  if(r.ok) alert('Sonido silenciado por '+min+' min. El aviso visual sigue y una deteccion nueva re-suena.');
-  else alert('No se pudo: '+(r.msg||''));
+  if(!r.ok){ alert('No se pudo: '+(r.msg||'')); return; }
+  snoozeSet=min;
+  snoozeEnd = min?Date.now()+min*60000:0;
+  pintarSnooze();
  }
 
  let timerCom=null;
@@ -1824,31 +1846,31 @@ const char PAGINA[] PROGMEM = R"HTML(
      const enviado = e.tipo==='msg_env';
      const align = enviado?'right':'left';
      // Color: verde enviado / acento recibido. Naranja si el enviado no se confirmo (est==3).
-     let color = enviado?'#1b5e20':'var(--accent)';
-     if(enviado && e.est===3) color='#e67e22';
+     let color = enviado?'var(--ok)':'var(--accent)';
+     if(enviado && e.est===3) color='var(--warn)';
      // Pie: recibidos -> "-72dBm, SNR 9.5, 20:05" ; enviados -> hora (+ aviso si naranja)
      let pie = '';
      if(e.sig) pie = e.rssi+'dBm, SNR '+e.snr+', '+(e.hora||'');
      else { pie = (e.hora||''); if(enviado && e.est===3) pie += ' · sin confirmar'; }
-     const encab = e.encab ? '<div style="font-size:.68em;opacity:.8;margin-bottom:2px">'+esc(e.encab)+'</div>' : '';
+     const encab = e.encab ? '<div style="font-size:.72em;opacity:.8;margin-bottom:2px">'+esc(e.encab)+'</div>' : '';
      htmlChat+='<div style="text-align:'+align+';margin:5px 0">'+
        '<span style="display:inline-block;background:'+color+';color:#fff;padding:6px 10px;border-radius:10px;max-width:80%;text-align:left;overflow-wrap:anywhere;word-break:break-word">'+
          encab+
-         '<div style="font-size:.95em;line-height:1.25">'+esc(e.texto)+'</div>'+
-         '<div style="font-size:.64em;opacity:.75;margin-top:3px">'+esc(pie)+'</div>'+
+         '<div style="font-size:.9em;line-height:1.25">'+esc(e.texto)+'</div>'+
+         '<div style="font-size:.72em;opacity:.75;margin-top:3px">'+esc(pie)+'</div>'+
        '</span></div>';
     }
    });
    // Eventos (emergencias, estados) - del mas nuevo primero
    d.forEach(e=>{
     if(e.tipo==='emergencia' || e.tipo==='estado'){
-     let color=e.tipo==='emergencia'?'var(--hi)':'#2a7';
+     let color=e.tipo==='emergencia'?'var(--hi)':'var(--ok)';
      let pref=e.tipo==='emergencia'?'🔥 ':'ℹ ';
      htmlEv+='<div style="color:'+color+';padding:2px 0;border-bottom:1px solid var(--accent)">'+pref+esc(e.texto)+'</div>';
     }
    });
-   chat.innerHTML = htmlChat || '<span style="color:#888">Sin mensajes</span>';
-   evs.innerHTML = htmlEv || '<span style="color:#888">Sin eventos</span>';
+   chat.innerHTML = htmlChat || '<span style="color:var(--muted)">Sin mensajes</span>';
+   evs.innerHTML = htmlEv || '<span style="color:var(--muted)">Sin eventos</span>';
    if(pegadoAbajo) chat.scrollTop=chat.scrollHeight;   // solo si estaba al final
    // NO llamamos cargarComandos() aca: leeria la SD cada 3s (spike del buzzer en GPIO13).
    // La lista de comandos se carga al abrir la pestana y al agregar/borrar uno.
@@ -1918,13 +1940,13 @@ const char PAGINA[] PROGMEM = R"HTML(
    else d.peers.forEach(p=>sel.innerHTML+='<option value="'+esc(p)+'">'+esc(p)+'</option>');
    // Lista de comandos personalizados
    const c=document.getElementById('cmd-personalizados');
-   if(!d.comandos.length){ c.innerHTML='<p class="info" style="color:#888">No hay comandos personalizados</p>'; return; }
+   if(!d.comandos.length){ c.innerHTML='<p class="info" style="color:var(--muted)">No hay comandos personalizados</p>'; return; }
    c.innerHTML='';
    const grid=document.createElement('div'); grid.className='opciones-grid';
    d.comandos.forEach(cmd=>{
     const wrap=document.createElement('div'); wrap.style.cssText='display:flex;gap:4px;align-items:center;margin:6px 0';
     wrap.innerHTML='<button class="opcion" style="margin:0;flex:1" onclick="enviarComando(\''+cmd+'\')">'+cmd+'</button>'+
-     '<button class="ajustes-btn" style="background:#a33" onclick="eliminarComando(\''+cmd+'\')">X</button>';
+     '<button class="ajustes-btn" style="background:var(--danger)" onclick="eliminarComando(\''+cmd+'\')">X</button>';
     c.appendChild(wrap);
    });
   }catch(e){ /* silencioso */ }
@@ -1964,7 +1986,7 @@ const char PAGINA[] PROGMEM = R"HTML(
    const inc=await (await fetch('/api/devices-incompletos')).json();
    if(inc.length){ sep.style.display='block'; ci.innerHTML='';
     inc.forEach(v=>{const b=document.createElement('button');b.className='item-disp';
-     b.style.borderColor='#e9a';
+     b.style.borderColor='var(--aviso)';
      b.textContent=v.nombre+'  ('+v.botones+' botones, incompleto)';
      b.onclick=()=>tocarIncompleto(v.id,v.nombre,v.botones);ci.appendChild(b);});
    } else sep.style.display='none';
@@ -1990,7 +2012,7 @@ const char PAGINA[] PROGMEM = R"HTML(
    if(d.ok){
     let m='Importado: '+d.validos+' botones';
     if(d.descartados>0) m+=' ('+d.descartados+' descartados: '+d.descartadosNombres+')';
-    info.innerHTML='<span style="color:#2a7">'+m+'</span><br>Disponible en Dispositivos registrados.';
+    info.innerHTML='<span style="color:var(--ok)">'+m+'</span><br>Disponible en Dispositivos registrados.';
    } else info.innerHTML='<span style="color:var(--hi)">Error: '+d.msg+'</span>';
   }catch(e){ info.textContent='Error de red: '+e; }
  }
@@ -2069,8 +2091,8 @@ const char PAGINA[] PROGMEM = R"HTML(
  }
  function preguntarFunciono(){
   document.getElementById('map-area').innerHTML='<h4>Ha funcionado "'+esc(mapNombreBtn)+'"?</h4>'+
-   '<button class="opcion" style="background:#2a7" onclick="guardarBoton()">Si, guardar</button>'+
-   '<button class="opcion" style="background:#a33" onclick="capturarBoton()">No, reintentar</button>';
+   '<button class="opcion" style="background:var(--ok)" onclick="guardarBoton()">Si, guardar</button>'+
+   '<button class="opcion" style="background:var(--danger)" onclick="capturarBoton()">No, reintentar</button>';
  }
  async function guardarBoton(){
   const r=await (await fetch('/api/ir-map-guardar?id='+encodeURIComponent(mapId)+'&nombre='+encodeURIComponent(mapNombreBtn))).json();
@@ -2081,7 +2103,7 @@ const char PAGINA[] PROGMEM = R"HTML(
   document.getElementById('map-area').innerHTML='<h4>Anadir mas botones o finalizar?</h4>'+
    '<p class="info">Botones guardados: '+mapCount+'</p>'+
    '<button class="opcion" onclick="pedirNombreBoton()">Anadir +</button>'+
-   '<button class="opcion" style="background:#2a7" onclick="finalizarMapeo()">Finalizar</button>';
+   '<button class="opcion" style="background:var(--ok)" onclick="finalizarMapeo()">Finalizar</button>';
  }
  async function finalizarMapeo(){
   if(mapCount===0){ alert('No capturaste ningun boton. Quedo incompleto.'); mapId=null; irInicio(); return; }
@@ -2135,8 +2157,8 @@ const char PAGINA[] PROGMEM = R"HTML(
  async function probarBotonProto(){ await fetch('/api/ir-mapproto-probar'); preguntarFuncionoProto(); }
  function preguntarFuncionoProto(){
   document.getElementById('map-area').innerHTML='<h4>Ha funcionado "'+esc(mapNombreBtn)+'"?</h4>'+
-   '<button class="opcion" style="background:#2a7" onclick="guardarBotonProto()">Si, guardar</button>'+
-   '<button class="opcion" style="background:#a33" onclick="capturarBotonProto()">No, reintentar</button>';
+   '<button class="opcion" style="background:var(--ok)" onclick="guardarBotonProto()">Si, guardar</button>'+
+   '<button class="opcion" style="background:var(--danger)" onclick="capturarBotonProto()">No, reintentar</button>';
  }
  async function guardarBotonProto(){
   const r=await (await fetch('/api/ir-mapproto-guardar?id='+encodeURIComponent(mapId)+'&nombre='+encodeURIComponent(mapNombreBtn))).json();
@@ -2147,7 +2169,7 @@ const char PAGINA[] PROGMEM = R"HTML(
   document.getElementById('map-area').innerHTML='<h4>Anadir mas botones o finalizar?</h4>'+
    '<p class="info">Botones guardados: '+mapCount+'</p>'+
    '<button class="opcion" onclick="pedirNombreBotonProto()">Anadir +</button>'+
-   '<button class="opcion" style="background:#2a7" onclick="finalizarMapeo()">Finalizar</button>';
+   '<button class="opcion" style="background:var(--ok)" onclick="finalizarMapeo()">Finalizar</button>';
  }
  // Aires
  const AIRES=[
@@ -2177,7 +2199,7 @@ const char PAGINA[] PROGMEM = R"HTML(
   AIRES.forEach(a=>{ const box=document.createElement('div'); box.style.margin='10px 0';
    box.innerHTML='<b>'+a.n+'</b><br>'+
     '<button class="ajustes-btn" style="margin:6px 6px 0 0" onclick="probarAire(\''+a.p+'\')">Probar Power</button>'+
-    '<button class="ajustes-btn" style="margin:6px 0 0 0;background:#2a7" onclick="crearAire(\''+a.p+'\')">Crear dispositivo</button>';
+    '<button class="ajustes-btn" style="margin:6px 0 0 0;background:var(--ok)" onclick="crearAire(\''+a.p+'\')">Crear dispositivo</button>';
    c.appendChild(box); });
   document.getElementById('aires-det').textContent='';
  }
@@ -2195,7 +2217,7 @@ const char PAGINA[] PROGMEM = R"HTML(
   const t=setInterval(()=>{ seg--; if(seg>0) info.textContent='Apunta el control del aire ('+seg+'s)'; },1000);
   setTimeout(async ()=>{ clearInterval(t);
    const res=await (await fetch('/api/ir-resultado')).json();
-   if(res.estado==='capturado') info.innerHTML='<b style="color:#2a7">Protocolo detectado:</b> '+res.protocolo+'<br>Si coincide con la lista, probalo/crealo arriba.';
+   if(res.estado==='capturado') info.innerHTML='<b style="color:var(--ok)">Protocolo detectado:</b> '+res.protocolo+'<br>Si coincide con la lista, probalo/crealo arriba.';
    else if(res.estado==='timeout') info.innerHTML='<span style="color:var(--hi)">No se detecto ninguna senal.</span>';
    else info.textContent='Estado: '+res.estado;
   }, seg*1000+300);
@@ -2219,7 +2241,7 @@ const char PAGINA[] PROGMEM = R"HTML(
    d.botones.forEach(b=>{ html+='<button class="item-disp" onclick="renombrarBtn(\''+escJ(b)+'\')">'+esc(b)+'</button>'; });
    html+='</div>';
   }
-  html+='<div style="margin:24px 0 8px"><button class="opcion" style="background:#a33" onclick="eliminarDispositivo()">Eliminar dispositivo</button></div>';
+  html+='<div style="margin:24px 0 8px"><button class="opcion" style="background:var(--danger)" onclick="eliminarDispositivo()">Eliminar dispositivo</button></div>';
   a.innerHTML=html;
  }
  async function guardarNombre(){
@@ -2259,7 +2281,7 @@ const char PAGINA[] PROGMEM = R"HTML(
    '<p>3. Se genera <code>&lt;archivo&gt;_importar.txt</code> al lado. Abrilo, copi&aacute; el contenido y pegalo en el cuadro de Importar.</p>'+
    '<p class="info">El HEX/BITS que genera es el mismo valor que el nodo guarda al capturar por recepci&oacute;n IR, as&iacute; que un c&oacute;digo importado funciona igual que uno capturado en vivo. Si un bot&oacute;n usa un protocolo no soportado, se descarta al importar.</p>'+
    '<h4>Formato (por si lo arm&aacute;s a mano)</h4>'+
-   '<pre style="background:var(--card);padding:10px;overflow-x:auto;font-size:.8em">nombre: TV Samsung Sala\ncolumnas: 3\nboton: Power | SAMSUNG | E0E040BF | 32</pre>'+
+   '<pre style="background:var(--card);padding:10px;overflow-x:auto;font-size:.82em">nombre: TV Samsung Sala\ncolumnas: 3\nboton: Power | SAMSUNG | E0E040BF | 32</pre>'+
    '<p>Cada boton: <b>Nombre | PROTOCOLO | HEX | BITS</b>. Protocolos: NEC, SONY, SAMSUNG, RC5, RC6, PANASONIC, JVC, SHARP, LG, DENON, PIONEER.</p>'+
    '<h4>Alternativa m&aacute;s simple</h4>'+
    '<p>Si ten&eacute;s el control f&iacute;sico, us&aacute; "Buscar por recepci&oacute;n IR": captur&aacute;s cada bot&oacute;n directamente.</p>';
@@ -2270,11 +2292,11 @@ const char PAGINA[] PROGMEM = R"HTML(
    const d=await (await fetch('/api/sd-estado')).json();
    const btn=document.getElementById('btn-abrir-sd');
    if(d.sd && d.ajena){
-    if(el) el.innerHTML='<span style="color:#e67e22">● SD de OTRO nodo (ID '+esc(d.owner)+'). No se cargan sus reglas; corren las fijadas en memoria interna.</span><br><button class="ajustes-btn" style="margin-top:6px" onclick="adoptarSD()">Adoptar esta SD para este nodo</button>';
+    if(el) el.innerHTML='<span style="color:var(--warn)">● SD de OTRO nodo (ID '+esc(d.owner)+'). No se cargan sus reglas; corren las fijadas en memoria interna.</span><br><button class="ajustes-btn" style="margin-top:6px" onclick="adoptarSD()">Adoptar esta SD para este nodo</button>';
     if(btn) btn.disabled=false; return true;
    }
-   if(d.sd){ if(el) el.innerHTML='<span style="color:#2a7">● microSD detectada</span>'; if(btn) btn.disabled=false; return true; }
-   if(el) el.innerHTML='<span style="color:#c0392b">● Sin microSD (insertá la tarjeta y volvé a comprobar)</span>'; if(btn) btn.disabled=true; return false;
+   if(d.sd){ if(el) el.innerHTML='<span style="color:var(--ok)">● microSD detectada</span>'; if(btn) btn.disabled=false; return true; }
+   if(el) el.innerHTML='<span style="color:var(--danger)">● Sin microSD (insertá la tarjeta y volvé a comprobar)</span>'; if(btn) btn.disabled=true; return false;
   }catch(e){ if(el) el.textContent='Error al comprobar: '+e; return false; }
  }
  async function adoptarSD(){
@@ -2287,10 +2309,10 @@ const char PAGINA[] PROGMEM = R"HTML(
   const d=await (await fetch('/api/identidad')).json();
   document.getElementById('aj-miid').value=d.mi_id;
   const c=document.getElementById('aj-peers'); c.innerHTML='';
-  if(!d.peers.length) c.innerHTML='<span style="color:#888">Ninguna aun</span>';
+  if(!d.peers.length) c.innerHTML='<span style="color:var(--muted)">Ninguna aun</span>';
   d.peers.forEach(p=>{
      c.innerHTML+='<div class="fila-item"><span>'+esc(p)+'</span>'+
-    '<button class="ajustes-btn" style="background:#a33" onclick="eliminarPeer(\''+escJ(p)+'\')">X</button></div>';
+    '<button class="ajustes-btn" style="background:var(--danger)" onclick="eliminarPeer(\''+escJ(p)+'\')">X</button></div>';
   });
   //OLED pantalla
   const pc=await (await fetch('/api/pantalla-config')).json();
@@ -2319,7 +2341,7 @@ const char PAGINA[] PROGMEM = R"HTML(
   const t=await (await fetch('/api/tiempo')).json();
   document.getElementById('aj-fechahora').textContent='Ahora: '+t.fechahora+(t.online?' (online)':' (sin internet)');
   document.getElementById('aj-tz').value=t.tz;
-  const nb=document.getElementById('ntp-auto-btn'); if(nb){ nb.textContent=t.ntpauto?'Auto: ON':'Auto: OFF'; nb.style.background=t.ntpauto?'#1b5e20':'#8b1a1a'; }
+  const nb=document.getElementById('ntp-auto-btn'); if(nb){ nb.textContent=t.ntpauto?'Auto: ON':'Auto: OFF'; nb.style.background=t.ntpauto?'var(--ok)':'var(--danger)'; }
   // ntfy
   const nt=await (await fetch('/api/ntfy-config')).json();
   document.getElementById('ntfy-activo').checked=nt.activo;
@@ -2335,7 +2357,7 @@ const char PAGINA[] PROGMEM = R"HTML(
   const det=await (await fetch('/api/deteccion-local')).json();
   const db=document.getElementById('det-btn');
   db.textContent = det.activa ? 'Deteccion Local: ON' : 'Deteccion Local: OFF';
-  db.style.background = det.activa ? '#1b5e20' : '#8b1a1a';
+  db.style.background = det.activa ? 'var(--ok)' : 'var(--danger)';
   revelarSecretos();
   cargarWifiEstado();
  }
@@ -2471,22 +2493,22 @@ const char PAGINA[] PROGMEM = R"HTML(
   // Cargar redes guardadas
   const redes=await (await fetch('/api/wifi-redes')).json();
   const cont=document.getElementById('wifi-lista-guardadas');
-  if(!redes.length){ cont.innerHTML='<span style="color:#888">Ninguna red guardada</span>'; }
+  if(!redes.length){ cont.innerHTML='<span style="color:var(--muted)">Ninguna red guardada</span>'; }
   else { cont.innerHTML='';
    redes.forEach((s,i)=>{
     const e=escJ(s);
     cont.innerHTML+='<div class="fila-item">'+
      '<span><button class="ajustes-btn" style="background:var(--accent2);margin-right:6px" title="Configurar red" onclick="abrirConfigRed(\''+e+'\')">&#9881;</button>'+
      (i===0?'<b>'+esc(s)+' (prioritaria)</b>':esc(s))+'</span>'+
-     '<button class="ajustes-btn" style="background:#a33" onclick="eliminarRed(\''+e+'\')">X</button></div>';
+     '<button class="ajustes-btn" style="background:var(--danger)" onclick="eliminarRed(\''+e+'\')">X</button></div>';
    });
   }
   const btn=document.getElementById('btn-forzar-ap');
   btn.textContent = d.forzar_ap ? 'Forzar AP: ON' : 'Forzar AP: OFF';
-  btn.style.background = d.forzar_ap ? '#1b5e20' : 'var(--accent2)';
+  btn.style.background = d.forzar_ap ? 'var(--ok)' : 'var(--accent2)';
   const b2=document.getElementById('btn-apsta');
   if(b2){ b2.textContent = d.ap_simultaneo ? 'AP+STA: ON' : 'AP+STA: OFF';
-          b2.style.background = d.ap_simultaneo ? '#1b5e20' : 'var(--accent2)'; }
+          b2.style.background = d.ap_simultaneo ? 'var(--ok)' : 'var(--accent2)'; }
  }
  async function escanearWifi(){
   const c=document.getElementById('wifi-lista'); c.innerHTML='Escaneando...';
@@ -2494,7 +2516,7 @@ const char PAGINA[] PROGMEM = R"HTML(
   for(let intento=0;intento<10;intento++){
    const d=await (await fetch('/api/wifi-scan')).json();
    if(d.estado==='listo'){
-    if(!d.redes.length){ c.innerHTML='<span style="color:#888">No se encontraron redes</span>'; return; }
+    if(!d.redes.length){ c.innerHTML='<span style="color:var(--muted)">No se encontraron redes</span>'; return; }
     c.innerHTML='';
     d.redes.forEach(red=>{
      c.innerHTML+='<button class="item-disp" onclick="elegirRed(\''+escJ(red.ssid)+'\')">'+
@@ -2555,10 +2577,10 @@ const char PAGINA[] PROGMEM = R"HTML(
      filaCfg('Puerta de enlace (gateway)','cfg-gw',d.gw)+
      filaCfg('Mascara de subred','cfg-mask',d.mask||'255.255.255.0')+
      filaCfg('DNS (opcional, por defecto el gateway)','cfg-dns',d.dns)+
-     '<p class="info" style="color:#e9a">Una IP fija mal configurada puede dejar el nodo inaccesible por WiFi. Si pasa, recuperala forzando el modo AP (boton BOOT 13-20s o desde aca si podes entrar).</p>'+
+     '<p class="info" style="color:var(--aviso)">Una IP fija mal configurada puede dejar el nodo inaccesible por WiFi. Si pasa, recuperala forzando el modo AP (boton BOOT 13-20s o desde aca si podes entrar).</p>'+
      '<label style="display:flex;align-items:center;gap:8px;margin:10px 0"><input type="checkbox" id="cfg-validar" checked> Validar datos para esta red</label>'+
-     '<p class="info" style="font-size:.85em">Si esta tildado, antes de guardar se comprueba que la IP y la puerta de enlace esten en la misma subred (evita dejar el nodo inaccesible). Destildalo solo si queres control absoluto, aun con valores que podrian estar mal.</p></div>';
-  h+='<button class="ajustes-btn" style="background:#2a7" onclick="guardarConfigRed(\''+esc+'\')">Guardar y reiniciar</button>';
+     '<p class="info" style="font-size:.82em">Si esta tildado, antes de guardar se comprueba que la IP y la puerta de enlace esten en la misma subred (evita dejar el nodo inaccesible). Destildalo solo si queres control absoluto, aun con valores que podrian estar mal.</p></div>';
+  h+='<button class="ajustes-btn" style="background:var(--ok)" onclick="guardarConfigRed(\''+esc+'\')">Guardar y reiniciar</button>';
   const p=document.getElementById('wifi-config-panel'); p.innerHTML=h;
   document.getElementById('wifi-main').style.display='none'; p.style.display='block';
  }
@@ -2616,7 +2638,7 @@ const char PAGINA[] PROGMEM = R"HTML(
   const r=await (await fetch('/api/set-irtab')).json();
   if(!r.ok){ alert('No se pudo'); return; }
   const ti=document.getElementById('tab-ir'); if(ti) ti.style.display=r.irtab?'':'none';
-  const ib=document.getElementById('irtab-btn'); if(ib){ ib.textContent=r.irtab?'Pestana IR: ON':'Pestana IR: OFF'; ib.style.background=r.irtab?'#1b5e20':'#8b1a1a'; }
+  const ib=document.getElementById('irtab-btn'); if(ib){ ib.textContent=r.irtab?'Pestana IR: ON':'Pestana IR: OFF'; ib.style.background=r.irtab?'var(--ok)':'var(--danger)'; }
   if(!r.irtab){ const cur=document.querySelector('.tabs .activo'); if(cur&&cur.id==='tab-ir') verTab(1,document.querySelector('.tabs button')); }
   alert('Reinicia el nodo para aplicar el cambio en los pines GPIO25/GPIO34 (liberarlos para Automatismo o devolverlos al IR).');
  }
@@ -2626,10 +2648,10 @@ const char PAGINA[] PROGMEM = R"HTML(
   const bi=document.getElementById('btn-fw-inst'); if(bi) bi.disabled=true;
   try{
    const d=await (await fetch('/api/fw-info')).json();
-   if(!d.sd){ el.innerHTML='<span style="color:#c0392b">Sin microSD insertada</span>'; return; }
-   if(!d.bin){ el.innerHTML='<span style="color:#e67e22">No se encontro /firmware.bin en la raiz de la SD</span>'; return; }
-   el.innerHTML='<span style="color:#2a7">firmware.bin: '+(d.size/1024).toFixed(0)+' KB'+(d.md5?' &middot; MD5 presente (se verificara)':' &middot; sin MD5 (recomendado agregarlo)')+'</span>';
-   if(bi) bi.disabled=false;
+   if(!d.sd){ el.innerHTML='<span style="color:var(--danger)">Sin microSD insertada</span>'; return; }
+   if(!d.bin){ el.innerHTML='<span style="color:var(--warn)">No se encontro /firmware.bin en la raiz de la SD</span>'; return; }
+   el.innerHTML=d.md5?('<span style="color:var(--ok)">firmware.bin: '+(d.size/1024).toFixed(0)+' KB &middot; MD5 presente (se verificara)</span>'):('<span style="color:var(--warn)">firmware.bin: '+(d.size/1024).toFixed(0)+' KB &middot; falta firmware.md5 (obligatorio): no se puede instalar</span>');
+   if(bi) bi.disabled=!d.md5;
   }catch(e){ el.textContent='Error: '+e; }
  }
  async function fwInstalar(){
@@ -2674,7 +2696,7 @@ const char PAGINA[] PROGMEM = R"HTML(
  function splashReinicio(){
   document.body.innerHTML='<div style="position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;background:var(--bg);text-align:center;padding:20px;box-sizing:border-box">'+
    '<div style="font-size:2.6em;font-weight:700;letter-spacing:3px;color:var(--hi)">REINICIANDO...</div>'+
-   '<div style="font-size:1.15em;margin-top:18px;color:var(--info)">Recargue esta p&aacute;gina cuando el nodo haya terminado de iniciar.</div></div>';
+   '<div style="font-size:1.1em;margin-top:18px;color:var(--info)">Recargue esta p&aacute;gina cuando el nodo haya terminado de iniciar.</div></div>';
  }
  async function reiniciarNodo(){
   if(!confirm('Reiniciar el nodo ahora?')) return;
@@ -2701,7 +2723,7 @@ const char PAGINA[] PROGMEM = R"HTML(
   const c=document.getElementById('rg-cond-lista'); c.innerHTML='';
   condiciones.forEach((cond,i)=>{
    const box=document.createElement('div');
-   box.style.cssText='background:var(--card);border:1px solid var(--accent);border-radius:6px;padding:8px;margin:6px 0';
+   box.style.cssText='background:var(--card);border:1px solid var(--accent);border-radius:8px;padding:8px;margin:6px 0';
    let campos='';
    // Selector de tipo
    campos+='<select onchange="condCambiaTipo('+i+',this.value)" style="padding:4px">'+
@@ -2717,18 +2739,18 @@ const char PAGINA[] PROGMEM = R"HTML(
    } else if(cond.tipo==='VENTANA_HORARIA'){
     campos+='de <input type="time" value="'+cond.p1+'" onchange="condSet('+i+',\'p1\',this.value)" style="padding:4px"> a ';
     campos+='<input type="time" value="'+cond.p2+'" onchange="condSet('+i+',\'p2\',this.value)" style="padding:4px">';
-    campos+='<div class="info" style="font-size:.8em;margin-top:4px">Si el inicio es mayor que el fin, cruza la medianoche (ej. 20:00 a 06:00).</div>';
+    campos+='<div class="info" style="font-size:.82em;margin-top:4px">Si el inicio es mayor que el fin, cruza la medianoche (ej. 20:00 a 06:00).</div>';
    } else if(cond.tipo==='DIA_SEMANA'){
     const dias=['Lu','Ma','Mi','Ju','Vi','Sa','Do']; const m=(cond.p1||'0000000').padEnd(7,'0');
     campos+='<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px">';
-    for(let k=0;k<7;k++) campos+='<label style="font-size:.85em"><input type="checkbox" '+(m.charAt(k)==='1'?'checked':'')+' onchange="condDiaSet('+i+','+k+',this.checked)"> '+dias[k]+'</label>';
+    for(let k=0;k<7;k++) campos+='<label style="font-size:.82em"><input type="checkbox" '+(m.charAt(k)==='1'?'checked':'')+' onchange="condDiaSet('+i+','+k+',this.checked)"> '+dias[k]+'</label>';
     campos+='</div>';
    } else if(cond.tipo==='RANGO_FECHA'){
     campos+='<input type="date" value="'+cond.p1+'" onchange="condSet('+i+',\'p1\',this.value)" style="padding:4px"> a ';
     campos+='<input type="date" value="'+cond.p2+'" onchange="condSet('+i+',\'p2\',this.value)" style="padding:4px">';
    }
-   campos+='<div style="margin-top:4px"><label style="font-size:.85em"><input type="checkbox" '+(cond.negada?'checked':'')+' onchange="condSet('+i+',\'negada\',this.checked)"> Negar (NO)</label>'+
-    '<button class="ajustes-btn" style="background:#a33;float:right;padding:2px 8px" onclick="quitarCondicion('+i+')">X</button></div>';
+   campos+='<div style="margin-top:4px"><label style="font-size:.82em"><input type="checkbox" '+(cond.negada?'checked':'')+' onchange="condSet('+i+',\'negada\',this.checked)"> Negar (NO)</label>'+
+    '<button class="ajustes-btn" style="background:var(--danger);float:right;padding:2px 8px" onclick="quitarCondicion('+i+')">X</button></div>';
    box.innerHTML=campos;
    c.appendChild(box);
   });
@@ -2740,7 +2762,7 @@ const char PAGINA[] PROGMEM = R"HTML(
  let reglaSinSD=false;   // esta regla se fija (o no) en memoria interna
  function renderSinSDBtn(){
   const b=document.getElementById('rg-sinsd-btn'); if(!b) return;
-  b.style.background=reglaSinSD?'#1b5e20':'#8b1a1a';
+  b.style.background=reglaSinSD?'var(--ok)':'var(--danger)';
   b.textContent='Disponible sin SD: '+(reglaSinSD?'ON':'OFF');
  }
  function toggleReglaSinSD(){ reglaSinSD=!reglaSinSD; renderSinSDBtn(); }
@@ -2810,11 +2832,11 @@ const char PAGINA[] PROGMEM = R"HTML(
    c.innerHTML=h;
   }
   else if(t==='ALARMA') c.innerHTML='<select id="a-val" style="padding:6px"><option value="on">Activar</option><option value="off">Desactivar</option></select>';
-  else if(t==='RELE') c.innerHTML='<select id="a-val" onchange="releTimerUI()" style="padding:6px"><option value="on">Encender</option><option value="off">Apagar</option><option value="toggle">Alternar</option><option value="timer">Temporizador</option></select><div id="a-timer" style="display:none;margin-top:8px"><select id="a-timer-est" style="padding:6px"><option value="on">Encender</option><option value="off">Apagar</option></select> por <input id="a-timer-min" type="number" min="1" step="1" style="width:70px;padding:6px" placeholder="min"> minuto(s), luego cambia de estado.<p class="info" style="margin-top:4px">Cada disparo reinicia el temporizador (con PIR: se mantiene mientras haya movimiento).</p></div><div style="margin-top:8px"><button type="button" onclick="probarRele(\'on\')" style="padding:6px 10px;margin-right:6px;background:#1b5e20;color:#fff;border:none;border-radius:6px;cursor:pointer">Probar: encender</button><button type="button" onclick="probarRele(\'off\')" style="padding:6px 10px;background:#8b1a1a;color:#fff;border:none;border-radius:6px;cursor:pointer">Probar: apagar</button><span id="rele-test-res" style="margin-left:10px;color:var(--info)"></span><p class="info" style="margin-top:6px">Prueba directa del rele (GPIO12), no guarda la regla. Sirve para verificar el cableado.</p></div>';
+  else if(t==='RELE') c.innerHTML='<select id="a-val" onchange="releTimerUI()" style="padding:6px"><option value="on">Encender</option><option value="off">Apagar</option><option value="toggle">Alternar</option><option value="timer">Temporizador</option></select><div id="a-timer" style="display:none;margin-top:8px"><select id="a-timer-est" style="padding:6px"><option value="on">Encender</option><option value="off">Apagar</option></select> por <input id="a-timer-min" type="number" min="1" step="1" style="width:70px;padding:6px" placeholder="min"> minuto(s), luego cambia de estado.<p class="info" style="margin-top:4px">Cada disparo reinicia el temporizador (con PIR: se mantiene mientras haya movimiento).</p></div><div style="margin-top:8px"><button type="button" onclick="probarRele(\'on\')" style="padding:6px 10px;margin-right:6px;background:var(--ok);color:#fff;border:none;border-radius:8px;cursor:pointer">Probar: encender</button><button type="button" onclick="probarRele(\'off\')" style="padding:6px 10px;background:var(--danger);color:#fff;border:none;border-radius:8px;cursor:pointer">Probar: apagar</button><span id="rele-test-res" style="margin-left:10px;color:var(--info)"></span><p class="info" style="margin-top:6px">Prueba directa del rele (GPIO12), no guarda la regla. Sirve para verificar el cableado.</p></div>';
   else if(t==='SALIDA25'){
    const d=await (await fetch('/api/deteccion-local')).json();
    if(document.getElementById('rg-atipo').value!==t) return;   // cambio de accion mientras cargaba
-   if(d.irtab){ c.innerHTML='<p class="info" style="color:#e9a">GPIO25 esta en uso por el emisor IR. Desactiva la pestana IR en Ajustes &gt; Interfaz para liberarlo.</p>'; }
+   if(d.irtab){ c.innerHTML='<p class="info" style="color:var(--aviso)">GPIO25 esta en uso por el emisor IR. Desactiva la pestana IR en Ajustes &gt; Interfaz para liberarlo.</p>'; }
    else { c.innerHTML='<select id="a-val" style="padding:6px"><option value="on">Encender (ALTO)</option><option value="off">Apagar (BAJO)</option><option value="toggle">Alternar</option></select><p class="info" style="margin-top:6px">Salida digital de 3,3 V en GPIO25. Util para disparar un modulo de rele o similar. Solo disponible con la pestana IR desactivada. No uses GPIO25 ademas como disparador de pin (debe ser entrada O salida, no ambas).</p>'; }
   }
   else if(t==='LORA'){
@@ -2825,10 +2847,10 @@ const char PAGINA[] PROGMEM = R"HTML(
    c.innerHTML='<select id="a-dest" style="width:45%;padding:6px">'+opts+'</select> <input id="a-cmd" style="width:45%;padding:6px" placeholder="Comando"> <input id="a-arg" style="width:90%;padding:6px;margin-top:4px" placeholder="Argumento (opcional)">';
   }
   else if(t==='NOTIFICAR') c.innerHTML='<input id="a-notif" maxlength="100" style="width:90%;padding:6px" placeholder="Texto de la notificacion (ej: Incendio en el aula)">';
-  else if(t==='REINICIAR') c.innerHTML='<p class="info" style="color:#e9a">Solo funciona si el disparador es un comando LoRa. Reinicia el nodo que recibe el comando.</p>';
+  else if(t==='REINICIAR') c.innerHTML='<p class="info" style="color:var(--aviso)">Solo funciona si el disparador es un comando LoRa. Reinicia el nodo que recibe el comando.</p>';
   else if(t==='ALARMA_SONAR') c.innerHTML='<p class="info">Hace sonar la alarma de incendio (buzzer, pantalla, aviso remoto).</p>';
   else if(t==='ALARMA_RESET') c.innerHTML='<p class="info">Silencia y resetea la alarma de incendio (equivale al boton "Silenciar / Resetear").</p>';
-  else if(t==='FORZAR_AP') c.innerHTML='<p class="info" style="color:#e9a">Fuerza el modo AP (punto de acceso propio del nodo) y la reinicia. Sirve para recuperar el acceso. Atencion: corta la conexion WiFi actual.</p>';
+  else if(t==='FORZAR_AP') c.innerHTML='<p class="info" style="color:var(--aviso)">Fuerza el modo AP (punto de acceso propio del nodo) y la reinicia. Sirve para recuperar el acceso. Atencion: corta la conexion WiFi actual.</p>';
   else c.innerHTML='';   // cualquier accion sin campos: limpiar
   }
  async function cargarBotonesDev(){
@@ -2983,11 +3005,11 @@ const char PAGINA[] PROGMEM = R"HTML(
     box.style.cssText='background:var(--card);border:1px solid var(--accent);border-radius:8px;padding:12px;margin:8px 0';
     box.innerHTML=
      '<div style="display:flex;justify-content:space-between;align-items:center">'+
-      '<b style="color:'+(r.activa?'#7a9':'#888')+'">'+esc(r.nombre)+'</b>'+
+      '<b style="color:'+(r.activa?'var(--ok)':'var(--muted)')+'">'+esc(r.nombre)+'</b>'+
       '<div style="display:flex;gap:6px;flex-shrink:0">'+
-       '<button class="ajustes-btn" style="margin:0;background:'+(r.activa?'#1b5e20':'#8b1a1a')+'" onclick="toggleRegla(\''+r.id+'\','+(r.activa?0:1)+')">'+(r.activa?'ON':'OFF')+'</button>'+
+       '<button class="ajustes-btn" style="margin:0;background:'+(r.activa?'var(--ok)':'var(--danger)')+'" onclick="toggleRegla(\''+r.id+'\','+(r.activa?0:1)+')">'+(r.activa?'ON':'OFF')+'</button>'+
        '<button class="ajustes-btn" style="margin:0;background:var(--accent2)" onclick="editarRegla(\''+r.id+'\')">Editar</button>'+
-       '<button class="ajustes-btn" style="margin:0;background:#a33" onclick="eliminarRegla(\''+r.id+'\',\''+escJ(r.nombre)+'\')">X</button>'+
+       '<button class="ajustes-btn" style="margin:0;background:var(--danger)" onclick="eliminarRegla(\''+r.id+'\',\''+escJ(r.nombre)+'\')">X</button>'+
       '</div>'+
      '</div>'+
      '<p class="info" style="margin:6px 0 0">Disparador: '+esc(r.disp)+'</p>'+
@@ -3132,7 +3154,7 @@ const char PAGINA[] PROGMEM = R"HTML(
    if(d.tema){ document.body.dataset.theme=d.tema; const ts=document.getElementById('aj-tema'); if(ts) ts.value=d.tema; }
    actualizarFavicon();
    const ti=document.getElementById('tab-ir'); if(ti) ti.style.display=d.irtab?'':'none';
-   const ib=document.getElementById('irtab-btn'); if(ib){ ib.textContent=d.irtab?'Pestana IR: ON':'Pestana IR: OFF'; ib.style.background=d.irtab?'#1b5e20':'#8b1a1a'; }
+   const ib=document.getElementById('irtab-btn'); if(ib){ ib.textContent=d.irtab?'Pestana IR: ON':'Pestana IR: OFF'; ib.style.background=d.irtab?'var(--ok)':'var(--danger)'; }
  }catch(e){} })();
 
   async function cargarSistemaUso(){
@@ -3146,9 +3168,9 @@ const char PAGINA[] PROGMEM = R"HTML(
    const est=await (await fetch('/api/log-estado')).json();
    const btn=document.getElementById('log-toggle-btn');
    btn.textContent = est.activo ? 'Registro: ON' : 'Registro: OFF';
-   btn.style.background = est.activo ? '#1b5e20' : '#8b1a1a';
+   btn.style.background = est.activo ? 'var(--ok)' : 'var(--danger)';
    const db=document.getElementById('debug-toggle-btn');
-   if(db){ db.textContent = est.debug ? 'Monitor serie: ON' : 'Monitor serie: OFF'; db.style.background = est.debug ? '#1b5e20' : '#8b1a1a'; }
+   if(db){ db.textContent = est.debug ? 'Monitor serie: ON' : 'Monitor serie: OFF'; db.style.background = est.debug ? 'var(--ok)' : 'var(--danger)'; }
    document.getElementById('log-info').textContent = est.sd ? 'Guardando en microSD' : 'Sin SD: solo ultimas 30 lineas en RAM';
    const txt=await (await fetch('/api/log')).text();
    const caja=document.getElementById('log-caja');
@@ -3158,8 +3180,8 @@ const char PAGINA[] PROGMEM = R"HTML(
    lineas.forEach(l=>{
     let color='var(--info)';
     if(l.indexOf('[ERROR]')>=0) color='var(--hi)';
-    else if(l.indexOf('[WARN]')>=0) color='#e6a23c';
-    else if(l.indexOf('[INFO]')>=0) color='#7a9';
+    else if(l.indexOf('[WARN]')>=0) color='var(--warn)';
+    else if(l.indexOf('[INFO]')>=0) color='var(--ok)';
     html+='<div style="color:'+color+'">'+l.replace(/</g,'&lt;')+'</div>';
    });
    caja.innerHTML=html;
@@ -3234,7 +3256,7 @@ const char PAGINA[] PROGMEM = R"HTML(
  }
  function toggleEnVivo(){
   if(diagVivoTimer){ pararDiagVivo(); return; }
-  const b=document.getElementById('btn-envivo'); if(b){ b.textContent='Señales en vivo: ON'; b.style.background='#2a7'; }
+  const b=document.getElementById('btn-envivo'); if(b){ b.textContent='Señales en vivo: ON'; b.style.background='var(--ok)'; }
   tickDiagVivo();
   diagVivoTimer=setInterval(tickDiagVivo,1000);
  }
@@ -3251,6 +3273,82 @@ const char PAGINA[] PROGMEM = R"HTML(
  });
 </script></body></html>
 )HTML";
+
+// Shell del explorador de SD: HTML+CSS+JS servido tal cual desde PROGMEM (costo de RAM ~0).
+// El navegador pide /api/sd-list (JSON, una pagina por vez), ordena/formatea esa pagina, la renderiza
+// y navega con prev/next. El nodo ya no arma HTML ni ordena (eso era el cuello de RAM/CPU del explorador).
+const char SD_SHELL[] PROGMEM = R"SDSH(
+<!DOCTYPE html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Explorador SD</title><style>
+:root{--bg:#1a1a2e;--card:#16213e;--accent:#0f3460;--accent2:#533483;--hi:#e94560;--info:#9ad}
+:root{--muted:#8a8a8a}
+body[data-theme=contraste]{--bg:#000;--card:#0c0c0c;--accent:#1565c0;--accent2:#6a1b9a;--hi:#ffeb3b;--info:#fff}
+body[data-theme=verde]{--bg:#0e1f17;--card:#13301f;--accent:#1b5e20;--accent2:#00695c;--hi:#26a69a;--info:#9fd8c0}
+body[data-theme=ambar]{--bg:#241c10;--card:#392d14;--accent:#8a5a00;--accent2:#a15c00;--hi:#ffb300;--info:#e6cfa0}
+body[data-theme=purpura]{--bg:#160c2e;--card:#231544;--accent:#4527a0;--accent2:#7b1fa2;--hi:#b388ff;--info:#cdb8ff}
+body[data-theme=gris]{--bg:#1b1b1b;--card:#272727;--accent:#3d3d3d;--accent2:#555;--hi:#9e9e9e;--info:#cfcfcf}
+body{font-family:sans-serif;background:var(--bg);color:#eee;margin:0;padding:12px}
+a{color:var(--info);text-decoration:none}
+.top{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px}
+.btn{background:var(--accent);color:#fff;padding:8px 12px;border-radius:8px;border:none;cursor:pointer;font-size:1em}
+.btn:disabled{opacity:.5}
+.lista{display:grid;grid-template-columns:1fr;gap:6px}
+@media(min-width:700px){.lista{grid-template-columns:1fr 1fr}}
+.item{background:var(--card);border:1px solid var(--accent);border-radius:8px;padding:10px;display:flex;justify-content:space-between;align-items:center}
+.carpeta{background:var(--accent);font-weight:bold;border-color:var(--accent2)}
+.atras{background:var(--accent2);font-weight:bold;border-color:var(--hi)}
+.meta{color:var(--muted);font-size:.82em}
+</style></head><body>
+<div class="top"><a href="/" class="btn">&larr; Volver al panel</a><span id="ruta"></span></div>
+<div class="top"><button class="btn" id="ord">Orden: Nombre</button><span class="meta" id="pag"></span></div>
+<div class="lista" id="lista">Cargando...</div>
+<div class="top" id="pagctl"></div>
+<script>
+var qs=new URLSearchParams(location.search),path=qs.get("path")||"/",items=[],start=0,more=false,hist=[];
+var sort=qs.get("sort")||"nombre"; if(!/^(nombre|tam|fecha|tipo)$/.test(sort))sort="nombre";  // valida el set: evita XSS por ?sort= reflejado en los href
+function esc(s){return s.replace(/[&<>"]/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;"}[c];});}
+function fsize(b){return b<1024?b+" B":(b/1024).toFixed(1)+" KB";}
+function ext(n){var d=n.lastIndexOf(".");return d>0?n.slice(d+1).toLowerCase():"";}
+function ordenar(){items.sort(function(a,b){   // ordena la pagina actual (el nodo la manda en orden de directorio)
+ if(a.d!=b.d)return b.d-a.d;
+ if(sort=="tam")return a.s-b.s;
+ if(sort=="fecha")return b.t-a.t;
+ if(sort=="tipo"){var ea=ext(a.n),eb=ext(b.n);if(ea!=eb)return ea<eb?-1:1;}
+ return a.n.toLowerCase()<b.n.toLowerCase()?-1:1;});}
+function etiq(){return {nombre:"Nombre",tam:"Tamano",fecha:"Fecha",tipo:"Tipo"}[sort];}
+function fileUrl(p){return "/sd-file?path="+encodeURIComponent(p);}
+function dirUrl(p){return "/sd-explorer?path="+encodeURIComponent(p)+"&sort="+sort;}
+function render(){
+ document.getElementById("ord").textContent="Orden: "+etiq();
+ document.getElementById("ruta").textContent="Ruta: "+path;
+ var h="";
+ if(path!="/"){var i=path.lastIndexOf("/"),padre=i<=0?"/":path.slice(0,i);
+  h+="<div class='item atras'><a href='"+dirUrl(padre)+"'>&laquo; ... (Atras)</a></div>";}
+ for(var k=0;k<items.length;k++){var it=items[k],full=(path=="/"?"/":path+"/")+it.n;
+  if(it.d)h+="<div class='item carpeta'><a href='"+dirUrl(full)+"'>"+esc(it.n)+"/</a><span class='meta'>carpeta</span></div>";
+  else h+="<div class='item'><a href='"+fileUrl(full)+"' target='_blank'>"+esc(it.n)+"</a><span class='meta'>"+fsize(it.s)+" &middot; <a href='"+fileUrl(full)+"&dl=1'>descargar</a></span></div>";}
+ if(!items.length)h+="<div class='item'><span class='meta'>Carpeta vacia</span></div>";
+ document.getElementById("lista").innerHTML=h;
+ var multi=hist.length>0||more;
+ document.getElementById("pag").textContent=multi?("Pagina "+(hist.length+1)+" (items "+(start+1)+"-"+(start+items.length)+", orden por pagina)"):(items.length+" items");
+ var pc=document.getElementById("pagctl");pc.innerHTML="";
+ if(multi){
+  var a=document.createElement("button");a.className="btn";a.textContent="< Anterior";a.disabled=hist.length==0;a.onclick=function(){start=hist.pop();cargar();};
+  var b=document.createElement("button");b.className="btn";b.textContent="Siguiente >";b.disabled=!more;b.onclick=function(){hist.push(start);start+=items.length;cargar();};
+  pc.appendChild(a);pc.appendChild(b);}
+}
+document.getElementById("ord").onclick=function(){sort={nombre:"tam",tam:"fecha",fecha:"tipo",tipo:"nombre"}[sort];ordenar();render();};
+function cargar(){
+ document.getElementById("lista").textContent="Cargando...";
+ fetch("/api/sd-list?path="+encodeURIComponent(path)+"&start="+start).then(function(r){return r.json();}).then(function(d){
+  if(d.err){document.getElementById("lista").textContent="Error: "+d.err;document.getElementById("pagctl").innerHTML="";document.getElementById("pag").textContent="";return;}
+  document.body.dataset.theme=d.theme||"";
+  items=d.items||[];more=!!d.more;ordenar();render();
+ }).catch(function(){document.getElementById("lista").textContent="Error de red";});
+}
+cargar();
+</script></body></html>
+)SDSH";
 
 const char SCRIPT_PY[] PROGMEM = R"IRX42(
 #!/usr/bin/env python3
@@ -4536,7 +4634,7 @@ void procesarAlarma(){
     ultHumo=0; ultLlama=false; humoSaltoActual=0;
     // El estado de alarma solo cambia por prueba manual, no por sensores
     if(!alarmaEnclavada && pruebaAlarma){
-      estadoAlarma=AL_ALARMA; alarmaEnclavada=true;
+      estadoAlarma=AL_ALARMA; alarmaEnclavada=true; snoozeHastaMs=0;   // la prueba siempre debe sonar
     }
   }
 
@@ -5210,6 +5308,14 @@ void purgarLogsViejos(){
   purgarLogSiViejo(LOG_OLD_PATH);
 }
 
+// Monta la SD a SD_FREQ (25 MHz); si la tarjeta/cableado no lo banca, reintenta a 4 MHz (seguro).
+// Un bus mas rapido acelera mucho el indexado de carpetas (antes ~100 ms por archivo a 4 MHz).
+bool sdBegin(){
+  if(SD.begin(SD_CS, sdSPI, SD_FREQ)) return true;
+  SD.end();
+  return SD.begin(SD_CS, sdSPI, 4000000);   // 4 MHz: modo seguro
+}
+
 // Abre el log para agregar. Si el open falla con sdOk==true, lo mas probable es que
 // el montaje quedo rancio tras un cambio de tarjeta en caliente: re-montamos limpio
 // (SD.end + SD.begin) y reintentamos. Si tampoco hay tarjeta usable, sdOk pasa a false
@@ -5219,7 +5325,7 @@ File abrirLogAppend(){
   File f=SD.open(LOG_PATH,FILE_APPEND);
   if(!f){
     SD.end();
-    if(SD.begin(SD_CS, sdSPI)){ if(!SD.exists(CFG_DIR)) SD.mkdir(CFG_DIR); f=SD.open(LOG_PATH,FILE_APPEND); }
+    if(sdBegin()){ if(!SD.exists(CFG_DIR)) SD.mkdir(CFG_DIR); f=SD.open(LOG_PATH,FILE_APPEND); }
     else sdOk=false;
   }
   return f;
@@ -6624,7 +6730,7 @@ void verificarSD(){
     // No esta montada (o se acaba de retirar/cambiar): partir de cero y re-montar,
     // para leer SIEMPRE la tarjeta que esta presente ahora (no un montaje anterior).
     SD.end();
-    if(SD.begin(SD_CS, sdSPI)){
+    if(sdBegin()){
       sdOk=true;
       DBGLN("SD detectada e incorporada");
       registrar("SD insertada e incorporada en caliente");
@@ -6766,7 +6872,7 @@ void setup(){
   digitalWrite(RELE_PIN, RELE_OFF);   // relé apagado al arrancar
 
   sdSPI.begin(SD_SCK,SD_MISO,SD_MOSI,SD_CS);
-  sdOk=SD.begin(SD_CS,sdSPI);
+  sdOk=sdBegin();
   if(sdOk){
     if(!SD.exists(DIR_BASE)) SD.mkdir(DIR_BASE);
     DBGLN("SD lista");
@@ -7123,6 +7229,7 @@ void setup(){
     j+=",\"deteccion\":"+String(cfg.deteccionLocal?"true":"false");
     j+=",\"temp_desc\":"+String(tempErrorReg?"true":"false");
     j+=",\"enclavada\":"+String(alarmaEnclavada?"true":"false");
+    j+=",\"snooze_min\":"+String((snoozeHastaMs && (int32_t)(millis()-snoozeHastaMs)<0) ? (uint32_t)((snoozeHastaMs-millis()+59999UL)/60000UL) : 0);
     j+=",\"humo_pre\":"+String(cfg.humoPre)+",\"humo_alarm\":"+String(cfg.humoAlarm);
     j+=",\"temp_pre\":"+String(cfg.tempPre,1)+",\"temp_alarm\":"+String(cfg.tempAlarm,1);
     j+=",\"humo_activo\":"+String((cfg.humoFijoActivo||cfg.humoSaltoActivo)?"true":"false");
@@ -7182,6 +7289,7 @@ void setup(){
   server.on("/api/alarma-reset",HTTP_GET,[](AsyncWebServerRequest*r){
     AUTH(r);
     alarmaEnclavada=false; estadoAlarma=AL_NORMAL; pruebaAlarma=false; alarmaInicioMs=0;
+    snoozeHastaMs=0;   // limpia el silenciado: evita mostrar "Silenciado" estando ya en Vigilando
     dispararReglaAlarma("fin");
     digitalWrite(BUZZER_PIN,LOW);
     pausarHumoTrasSilencio();   // si fue por humo, inicia la pausa del sensor
@@ -7193,9 +7301,9 @@ void setup(){
     AUTH(r);
     if(!r->hasParam("min")){ r->send(400,"application/json","{\"ok\":false,\"msg\":\"falta min\"}"); return; }
     int min=r->getParam("min")->value().toInt();
-    if(min!=15 && min!=60){ r->send(400,"application/json","{\"ok\":false,\"msg\":\"solo 15 o 60\"}"); return; }
-    snoozeHastaMs = millis() + (uint32_t)min*60UL*1000UL;
-    registrar("ALARMA: silenciada "+String(min)+" min");
+    if(min!=0 && min!=15 && min!=30 && min!=60){ r->send(400,"application/json","{\"ok\":false,\"msg\":\"solo 0/15/30/60\"}"); return; }
+    snoozeHastaMs = min ? millis() + (uint32_t)min*60UL*1000UL : 0;   // min=0 cancela el silenciado
+    registrar(min ? "ALARMA: silenciada "+String(min)+" min" : "ALARMA: silenciado cancelado");
     DBGF("Snooze por %d min\n", min);
     r->send(200,"application/json","{\"ok\":true}");
   });
@@ -7506,8 +7614,9 @@ void setup(){
   server.on("/api/fw-update",HTTP_GET,[](AsyncWebServerRequest*r){
     AUTH(r);
     if(!sdOk){ r->send(200,"application/json","{\"ok\":false,\"msg\":\"sin microSD\"}"); return; }
-    bool hay; { SdLock _sd; hay=SD.exists("/firmware.bin"); }
+    bool hay, hayMd5; { SdLock _sd; hay=SD.exists("/firmware.bin"); hayMd5=SD.exists("/firmware.md5"); }
     if(!hay){ r->send(200,"application/json","{\"ok\":false,\"msg\":\"no hay /firmware.bin en la raiz de la SD\"}"); return; }
+    if(!hayMd5){ r->send(200,"application/json","{\"ok\":false,\"msg\":\"falta /firmware.md5 (obligatorio): agregalo a la SD\"}"); return; }
     fwUpdatePend=true;
     r->send(200,"application/json","{\"ok\":true}");
   });
@@ -8073,88 +8182,57 @@ void setup(){
     registrar("CONFIG: LoRa token cambiado");
     r->send(200,"application/json","{\"ok\":true,\"reiniciar\":true}");
   });
-  // Explorador de SD tipo index. Parametros: path (carpeta), sort (nombre/tam/fecha)
+  // Explorador de SD: sirve el shell estatico; el navegador ordena/formatea y navega (el nodo pagina en /api/sd-list).
   server.on("/sd-explorer",HTTP_GET,[](AsyncWebServerRequest*r){
     AUTH(r);
-    SdLock _sd;
-    verificarSD();   // re-chequear hot-swap al abrir el explorador
-    if(!sdOk){ r->send(200,"text/html","<h3>Sin microSD</h3><a href='/'>Volver al panel</a>"); return; }
+    // Sirve el shell estatico desde PROGMEM por chunks (no se copia a RAM). Ordenar/formatear y la
+    // navegacion entre paginas las hace el navegador; el nodo corta cada pagina en /api/sd-list.
+    size_t len=strlen_P(SD_SHELL);
+    r->send(r->beginChunkedResponse("text/html",[len](uint8_t *buf,size_t maxLen,size_t index)->size_t{
+      if(index>=len) return 0;
+      size_t chunk=len-index; if(chunk>maxLen) chunk=maxLen;
+      memcpy_P(buf,SD_SHELL+index,chunk);
+      return chunk;
+    }));
+  });
+  // Listado de una carpeta en JSON, PAGINADO en el nodo: lee solo una pagina (PAGE entradas desde
+  // 'start', en orden de directorio) por pedido. Asi el nodo nunca recorre de una toda una carpeta
+  // enorme (eso trababa/reiniciaba el nodo). El navegador ordena la pagina, formatea y navega con prev/next.
+  server.on("/api/sd-list",HTTP_GET,[](AsyncWebServerRequest*r){
+    AUTH(r);
     String path = r->hasParam("path") ? r->getParam("path")->value() : "/";
     if(!path.startsWith("/")) path="/"+path;
     if(path.length()>1 && path.endsWith("/")) path=path.substring(0,path.length()-1);
-    String sort = r->hasParam("sort") ? r->getParam("sort")->value() : "nombre";
-
-    // Recolectar entradas
-    struct Ent { String nombre; bool dir; uint32_t tam; uint32_t fecha; };
-    static Ent ents[100]; int nEnt=0;
-    File dir=SD.open(path); 
-    if(!dir || !dir.isDirectory()){ r->send(404,"text/html","<h3>Carpeta no encontrada</h3><a href='/sd-explorer'>Raiz</a>"); return; }
-    File e=dir.openNextFile();
-    while(e && nEnt<100){
-      String nm=String(e.name()); int b=nm.lastIndexOf('/'); if(b>=0) nm=nm.substring(b+1);
-      ents[nEnt].nombre=nm; ents[nEnt].dir=e.isDirectory(); ents[nEnt].tam=e.size();
-      ents[nEnt].fecha=e.getLastWrite(); nEnt++;
-      e=dir.openNextFile();
-    }
-    dir.close();
-
-    // Ordenar: carpetas primero, luego por el criterio
-    for(int i=0;i<nEnt-1;i++) for(int k=0;k<nEnt-1-i;k++){
-      bool swap=false;
-      Ent&A=ents[k]; Ent&B=ents[k+1];
-      if(A.dir!=B.dir){ swap=(!A.dir && B.dir); }   // carpetas primero
-      else {
-        if(sort=="tam") swap=(A.tam>B.tam);
-        else if(sort=="fecha") swap=(A.fecha<B.fecha);   // mas reciente primero
-        else { String a=A.nombre; a.toLowerCase(); String bb=B.nombre; bb.toLowerCase(); swap=(a>bb); }
+    long start = r->hasParam("start") ? r->getParam("start")->value().toInt() : 0;
+    if(start<0) start=0;
+    constexpr int PAGE=100;             // entradas por pagina: menos => menos freeze del OLED/lock por pedido, a cambio de mas paginas
+    constexpr long MAX_START=4000;      // tope en ENTRADAS recorridas (~40 pags a PAGE=100), indep. de PAGE. shortcut: se re-salta
+    if(start>MAX_START) start=MAX_START;//   O(start) por pedido con el SdLock tomado; capear acota la latencia del loop/alarma
+    String j; j.reserve(PAGE*56+96);    // ~56 B/item estimado + 96 de cabecera (promedio; nombres largos pueden realocar)
+    bool more=false; int n=0;
+    { SdLock _sd;
+      verificarSD();
+      if(!sdOk){ r->send(200,"application/json","{\"err\":\"sin microSD\"}"); return; }
+      File dir=SD.open(path);
+      if(!dir || !dir.isDirectory()){ r->send(404,"application/json","{\"err\":\"carpeta no encontrada\"}"); return; }
+      j="{\"path\":\""+jsonEscape(path)+"\",\"theme\":\""+jsonEscape(cfg.tema)+"\",\"start\":"+String(start)+",\"items\":[";
+      long i=0; File e=dir.openNextFile();
+      while(e){
+        if(i>=start){
+          if(n>=PAGE){ more=true; break; }   // hay al menos una entrada mas -> existe pagina siguiente
+          String nm=String(e.name()); int b=nm.lastIndexOf('/'); if(b>=0) nm=nm.substring(b+1);
+          j+=(n?",":""); j+="{\"n\":\""+jsonEscape(nm)+"\",\"d\":"+(e.isDirectory()?"1":"0")+",\"s\":"+String(e.isDirectory()?0:e.size())+",\"t\":"+String(e.getLastWrite())+"}";
+          n++;
+        }
+        i++;
+        if((i&127)==0) delay(1);   // cede CPU cada 128 entradas: evita watchdog/brownout en carpetas enormes
+        e=dir.openNextFile();
       }
-      if(swap){ Ent t=ents[k]; ents[k]=ents[k+1]; ents[k+1]=t; }
+      dir.close();
     }
-
-    // Armar HTML
-    String h="<!DOCTYPE html><html><head><meta charset='UTF-8'><meta name='viewport' content='width=device-width,initial-scale=1'>";
-    h+="<title>SD Explorer</title><style>";
-    // Paleta de temas (misma que el panel) para que el explorador respete el tema elegido
-    h+=":root{--bg:#1a1a2e;--card:#16213e;--accent:#0f3460;--accent2:#533483;--hi:#e94560;--info:#9ad}";
-    h+="body[data-theme='contraste']{--bg:#000000;--card:#0c0c0c;--accent:#1565c0;--accent2:#6a1b9a;--hi:#ffeb3b;--info:#ffffff}";
-    h+="body[data-theme='verde']{--bg:#0e1f17;--card:#13301f;--accent:#1b5e20;--accent2:#00695c;--hi:#26a69a;--info:#9fd8c0}";
-    h+="body[data-theme='ambar']{--bg:#241c10;--card:#392d14;--accent:#8a5a00;--accent2:#a15c00;--hi:#ffb300;--info:#e6cfa0}";
-    h+="body[data-theme='purpura']{--bg:#160c2e;--card:#231544;--accent:#4527a0;--accent2:#7b1fa2;--hi:#b388ff;--info:#cdb8ff}";
-    h+="body[data-theme='gris']{--bg:#1b1b1b;--card:#272727;--accent:#3d3d3d;--accent2:#555555;--hi:#9e9e9e;--info:#cfcfcf}";
-    h+="body{font-family:sans-serif;background:var(--bg);color:#eee;margin:0;padding:12px}";
-    h+="a{color:var(--info);text-decoration:none}";
-    h+=".top{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px}";
-    h+=".btn{background:var(--accent);color:#fff;padding:8px 12px;border-radius:6px;border:none}";
-    h+=".lista{display:grid;grid-template-columns:1fr;gap:6px}";
-    h+="@media(min-width:700px){.lista{grid-template-columns:1fr 1fr}}";
-    h+=".item{background:var(--card);border:1px solid var(--accent);border-radius:6px;padding:10px;display:flex;justify-content:space-between;align-items:center}";
-    h+=".carpeta{background:#22335a;font-weight:bold;border-color:var(--accent2)}";
-    h+=".meta{color:#89a;font-size:.8em}";
-    h+="</style></head><body data-theme='"+cfg.tema+"'>";
-    h+="<div class='top'><a href='/' class='btn'>&larr; Volver al panel</a>";
-    h+="<span>Ruta: "+htmlEsc(path)+"</span></div>";
-    // Ordenar
-    h+="<div class='top'>Ordenar: ";
-    h+="<a class='btn' href='/sd-explorer?path="+htmlEsc(path)+"&sort=nombre'>Nombre</a>";
-    h+="<a class='btn' href='/sd-explorer?path="+htmlEsc(path)+"&sort=tam'>Tamano</a>";
-    h+="<a class='btn' href='/sd-explorer?path="+htmlEsc(path)+"&sort=fecha'>Fecha</a></div>";
-    h+="<div class='lista'>";
-    // Link para subir (si no es raiz)
-    if(path!="/"){ int b=path.lastIndexOf('/'); String padre=(b<=0)?"/":path.substring(0,b);
-      h+="<div class='item carpeta'><a href='/sd-explorer?path="+htmlEsc(padre)+"&sort="+htmlEsc(sort)+"'>.. (subir)</a></div>"; }
-    // Entradas
-    for(int i=0;i<nEnt;i++){
-      String full=path=="/"?"/"+ents[i].nombre:path+"/"+ents[i].nombre;
-      if(ents[i].dir){
-        h+="<div class='item carpeta'><a href='/sd-explorer?path="+htmlEsc(full)+"&sort="+htmlEsc(sort)+"'>"+htmlEsc(ents[i].nombre)+"/</a><span class='meta'>carpeta</span></div>";
-      } else {
-        // Link directo al archivo (el navegador decide visualizar/descargar)
-        h+="<div class='item'><a href='/sd-file?path="+htmlEsc(full)+"' target='_blank'>"+htmlEsc(ents[i].nombre)+"</a>";
-        h+="<span class='meta'>"+String(ents[i].tam)+" B</span></div>";
-      }
-    }
-    h+="</div></body></html>";
-    r->send(200,"text/html",h);
+    if(start>=MAX_START) more=false;   // en el tope de navegacion no ofrecemos "siguiente" (protege el nodo)
+    j+="],\"more\":"+String(more?"true":"false")+"}";
+    r->send(200,"application/json",j);   // pagina acotada (<=PAGE items) -> el String cabe sobrado en RAM
   });
   // Sirve un archivo crudo (el navegador lo visualiza o descarga segun tipo)
   server.on("/sd-file",HTTP_GET,[](AsyncWebServerRequest*r){
@@ -8169,10 +8247,18 @@ void setup(){
     else if(path.endsWith(".json")) tipo="application/json";
     else if(path.endsWith(".png")) tipo="image/png";
     else if(path.endsWith(".jpg")||path.endsWith(".jpeg")) tipo="image/jpeg";
-    // shortcut: el streaming de r->send(SD,...) lee la SD fuera del lock (ocurre
+    // shortcut: el streaming de beginResponse(SD,...) lee la SD fuera del lock (ocurre
     // tras retornar el handler). Es una descarga manual, puntual y de solo lectura;
     // si en el futuro se guardan binarios grandes, pasar a respuesta por chunks con lock.
-    r->send(SD, path, tipo);
+    // Content-Disposition con el nombre real: al guardar en el telefono usa el nombre del archivo
+    // y no "sd-file". 'inline' previsualiza (imagenes/txt); ?dl=1 fuerza la descarga con el nombre.
+    String fn=path; { int b=fn.lastIndexOf('/'); if(b>=0) fn=fn.substring(b+1); }
+    fn.replace("\"",""); fn.replace("\r",""); fn.replace("\n","");   // saneo defensivo del header
+    AsyncWebServerResponse *resp=r->beginResponse(SD, path, tipo);
+    if(!resp){ r->send(500,"text/plain","sin memoria para servir el archivo"); return; }   // beginResponse puede devolver null (OOM)
+    String disp = r->hasParam("dl") ? "attachment" : "inline";
+    resp->addHeader("Content-Disposition",disp+"; filename=\""+fn+"\"");
+    r->send(resp);
   });
   server.on("/api/reiniciar",HTTP_GET,[](AsyncWebServerRequest*r){
     AUTH(r);
@@ -8354,18 +8440,23 @@ void actualizarFirmwareSD(){
   if(!f){ mostrarErrorFW("no se pudo abrir el .bin"); return; }
   size_t sz=f.size();
   if(sz < 200000){ f.close(); mostrarErrorFW("binario sospechosamente chico"); return; }  // sanity minimo
+  // MD5 OBLIGATORIO: sin una suma valida en /firmware.md5 NO se instala (protege ante un .bin
+  // corrupto por el bus SD). Se lee y valida ANTES de grabar; Update rechaza la imagen en end()
+  // si el MD5 no coincide, asi nunca se cambia a una particion corrupta.
+  String md5h="";
+  if(SD.exists("/firmware.md5")){
+    File m=SD.open("/firmware.md5", FILE_READ);
+    if(m){ String s=m.readStringUntil('\n'); m.close(); s.trim(); s.toLowerCase();
+      if(s.length()>=32){ String h=s.substring(0,32); bool hex=true;
+        for(int i=0;i<32;i++){ char c=h[i]; if(!((c>='0'&&c<='9')||(c>='a'&&c<='f'))){ hex=false; break; } }
+        if(hex) md5h=h; } }
+  }
+  if(md5h==""){ f.close(); mostrarErrorFW("falta /firmware.md5 valido"); return; }
   u8g2.clearBuffer(); u8g2.setFont(u8g2_font_6x12_tr);
   u8g2.drawStr(0,20,"Actualizando"); u8g2.drawStr(0,36,"firmware..."); u8g2.sendBuffer();
   if(!Update.begin(sz)){ f.close(); mostrarErrorFW(String("begin: ")+Update.errorString()); return; }
   otaSDActiva=true;   // OTA por SD activa: una subida por portal concurrente se rechaza
-  // Verificacion de integridad: si hay /firmware.md5, Update rechaza la imagen si no coincide.
-  if(SD.exists("/firmware.md5")){
-    File m=SD.open("/firmware.md5", FILE_READ);
-    if(m){ String md5=m.readStringUntil('\n'); m.close(); md5.trim(); md5.toLowerCase();
-      if(md5.length()>=32){ String h=md5.substring(0,32); bool hex=true;
-        for(int i=0;i<32;i++){ char c=h[i]; if(!((c>='0'&&c<='9')||(c>='a'&&c<='f'))){ hex=false; break; } }
-        if(hex) Update.setMD5(h.c_str()); } }
-  }
+  Update.setMD5(md5h.c_str());   // Update rechaza la imagen en end() si la suma no coincide
   Update.onProgress([](size_t done,size_t total){
     esp_task_wdt_reset();   // el grabado puede tardar >60 s con una SD lenta: alimentar el watchdog
     static int ult=-1; int pct=total?(int)(done*100/total):0;
