@@ -110,7 +110,7 @@ struct SdLock {
 
 // Version del firmware: formato AAMMDD.HHMM (fecha/hora de la ultima modificacion).
 // Se actualiza automaticamente en cada cambio del codigo.
-#define FW_VERSION "261231.2210"
+#define FW_VERSION "270101.1124"
 const char* DIR_BASE = "/ESP32_ir-devices";
 const char* CFG_DIR  = "/ESP32_config";
 const char* CFG_PATH = "/ESP32_config/config.txt";
@@ -1271,6 +1271,7 @@ const char PAGINA[] PROGMEM = R"HTML(
    <option value="ALARMA_SONAR">Hacer sonar la alarma de incendio</option>
    <option value="ALARMA_RESET">Silenciar / resetear alarma</option>
    <option value="FORZAR_AP">Forzar modo AP y reiniciar</option>
+   <option value="WIFI">Conmutar WiFi (STA / STA+AP)</option>
   </select>
   <div id="rg-acc-campos" style="margin-top:8px"></div>
 
@@ -2851,6 +2852,7 @@ const char PAGINA[] PROGMEM = R"HTML(
   else if(t==='ALARMA_SONAR') c.innerHTML='<p class="info">Hace sonar la alarma de incendio (buzzer, pantalla, aviso remoto).</p>';
   else if(t==='ALARMA_RESET') c.innerHTML='<p class="info">Silencia y resetea la alarma de incendio (equivale al boton "Silenciar / Resetear").</p>';
   else if(t==='FORZAR_AP') c.innerHTML='<p class="info" style="color:var(--aviso)">Fuerza el modo AP (punto de acceso propio del nodo) y la reinicia. Sirve para recuperar el acceso. Atencion: corta la conexion WiFi actual.</p>';
+  else if(t==='WIFI') c.innerHTML='<select id="a-val" style="padding:6px"><option value="sta">Solo WiFi (STA)</option><option value="apsta">WiFi + punto de acceso (STA+AP)</option></select><p class="info" style="margin-top:6px">Cambia el modo en caliente (sin reiniciar) y mantiene la conexion WiFi. Util para programar STA+AP en un horario y solo WiFi fuera de el (ahorra algo de energia). Sin efecto si el nodo esta en modo AP puro. <b>Ojo:</b> si entras por el AP propio del nodo (no por tu red WiFi), "Solo WiFi (STA)" te deja sin esa via hasta el proximo cambio a STA+AP o un reinicio.</p>';
   else c.innerHTML='';   // cualquier accion sin campos: limpiar
   }
  async function cargarBotonesDev(){
@@ -2951,6 +2953,7 @@ const char PAGINA[] PROGMEM = R"HTML(
   else if(atipo==='REINICIAR'){ aparam='si'; }
   else if(atipo==='ALARMA_RESET'){ aparam='si'; }
   else if(atipo==='FORZAR_AP'){ aparam='si'; }
+  else if(atipo==='WIFI'){ aparam=document.getElementById('a-val').value; }
 
   let url='/api/regla-crear?nombre='+encodeURIComponent(nombre)+'&dtipo='+dtipo+'&dparam='+encodeURIComponent(dparam)+'&atipo='+atipo+'&aparam='+encodeURIComponent(aparam);
   url+='&op='+document.getElementById('rg-op').value;
@@ -3083,6 +3086,7 @@ const char PAGINA[] PROGMEM = R"HTML(
    }
   }
   else if(tipo==='ALARMA'){ if(document.getElementById('a-val')) document.getElementById('a-val').value=param; }
+  else if(tipo==='WIFI'){ if(document.getElementById('a-val')) document.getElementById('a-val').value=param; }
   else if(tipo==='RELE'){ setTimeout(()=>{ const av=document.getElementById('a-val'); if(!av) return;
     if(param.indexOf('timer|')===0){ const p=param.split('|'); av.value='timer'; releTimerUI();
       const e=document.getElementById('a-timer-est'), m=document.getElementById('a-timer-min'); if(e)e.value=p[1]||'on'; if(m)m.value=p[2]||''; }
@@ -5981,6 +5985,16 @@ void ejecutarAccion(const Regla& r){
   } else if(r.accTipo=="FORZAR_AP"){
     // Fuerza el modo AP en el proximo arranque y reinicia (recuperacion de acceso)
     forzarModoAPyReiniciar("regla '"+r.nombre+"'");
+  } else if(r.accTipo=="WIFI"){
+    // Conmuta el AP concurrente en caliente (mismo camino probado que el switch del portal).
+    // No ofrecemos forzar AP puro a proposito (eso reinicia; para eso esta FORZAR_AP).
+    // aplicarApSimultaneo() es no-op en AP puro, asi que nunca deja sin acceso. Cualquier
+    // accParam != "apsta" cae en "sta" (default seguro).
+    bool nuevo = (r.accParam=="apsta");
+    if(cfg.apSimultaneo!=nuevo){   // solo si cambia: evita escrituras NVS y reaplicar de gusto
+      cfg.apSimultaneo=nuevo; guardarConfig(); apStaCambioPend=true;
+      registrar(String("WIFI: regla '")+r.nombre+"' -> "+(nuevo?"STA+AP":"solo WiFi (STA)"));
+    }
   } else if(r.accTipo=="REINICIAR"){
     // Solo permitido si el disparador es LoRa (seguridad)
     if(r.dispTipo=="LORA"){
@@ -6237,6 +6251,7 @@ String accionLegible(const String& tipo, const String& param){
   if(tipo=="ALARMA_SONAR") return "Hacer sonar alarma";
   if(tipo=="ALARMA_RESET") return "Silenciar / resetear alarma";
   if(tipo=="FORZAR_AP") return "Forzar modo AP y reiniciar";
+  if(tipo=="WIFI") return param=="apsta" ? "WiFi: STA+AP" : "WiFi: solo WiFi (STA)";
   return tipo+" "+param;
 }
 // Cambia el estado activa de una regla en su archivo + recarga RAM
