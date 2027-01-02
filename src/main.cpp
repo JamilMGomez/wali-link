@@ -39,6 +39,7 @@
 #include "esp_task_wdt.h"
 #include "esp_system.h"
 #include "esp_idf_version.h"
+#include "mbedtls/md.h"   // HMAC-SHA256 para autenticacion LoRa modo MAC
 
 // --- Monitor serial / modo debug (se puede apagar desde la pestana Registro) ---
 // Por defecto encendido (comportamiento actual). Los macros evitan tocar cada
@@ -110,7 +111,7 @@ struct SdLock {
 
 // Version del firmware: formato AAMMDD.HHMM (fecha/hora de la ultima modificacion).
 // Se actualiza automaticamente en cada cambio del codigo.
-#define FW_VERSION "270101.1124"
+#define FW_VERSION "270101.2311"
 const char* DIR_BASE = "/ESP32_ir-devices";
 const char* CFG_DIR  = "/ESP32_config";
 const char* CFG_PATH = "/ESP32_config/config.txt";
@@ -130,12 +131,10 @@ Preferences prefs;   // flash interna (NVS) para config sin SD
 #define LORA_DIO0 26
 #define LORA_BAND 433E6
 bool loraOk = false;
-uint32_t loraAceptados = 0, loraRechazados = 0;
 int ultimoRSSI = 0;
 float ultimoSNR = 0;
 bool esperandoAck = false;
 bool ackRecibido = false;
-uint32_t ackEnviadoMs = 0;
 const uint32_t ACK_TIMEOUT = 5000;
 
 // --- Reintento NO bloqueante de comandos LoRa con confirmacion por ACK ---
@@ -150,6 +149,17 @@ const uint32_t CMD_REINTENTO_MS = 600;
 // Dedup de recepcion: si llega el MISMO frame (<2s) es un reintento del emisor
 uint16_t ultCrcAceptado = 0;
 uint32_t ultCrcMs       = 0;
+
+// --- Modo MAC (autenticacion LoRa 1): contador de envio + ventana anti-replay por origen ---
+uint32_t loraCtrTx      = 1;     // proximo contador de envio a usar
+uint32_t loraCtrReserva = 1;     // techo ya reservado/persistido en NVS (se reserva de a bloques)
+portMUX_TYPE loraCtrMux = portMUX_INITIALIZER_UNLOCKED;   // protege el contador: armarTrama corre en el loop Y en la tarea async del web
+#define  LORA_CTR_BLOQUE 100     // contadores reservados por escritura NVS (evita gastar flash)
+#define  ARW_MAX 12              // origenes recordados para anti-replay
+#define  ARW_VENTANA 32          // ancho de la ventana deslizante (atado a los 32 bits de 'mapa')
+struct ArwEntrada { String origen; uint32_t ult; uint32_t mapa; };   // ult=ultimo ctr; mapa=bitmap de la ventana
+ArwEntrada arw[ARW_MAX];
+uint8_t arwIdx = 0;
 
 // --- Relay / retransmision por nodos (malla de 1 salto) ---
 String   cmdPendCmd = "";   // comando original encolado (para escalar a relay)
@@ -424,12 +434,6 @@ String jsonEscape(const String& s){
   String o=""; for(uint16_t i=0;i<s.length();i++){ char c=s[i]; if(c=='"'||c=='\\') o+='\\'; o+=c; } return o;
 }
 // Escapa para insertar texto en HTML (evita XSS al reflejar datos en paginas servidas en C++).
-String htmlEsc(const String& s){
-  String o=""; for(uint16_t i=0;i<s.length();i++){ char c=s[i];
-    if(c=='&') o+="&amp;"; else if(c=='<') o+="&lt;"; else if(c=='>') o+="&gt;";
-    else if(c=='"') o+="&quot;"; else if(c=='\'') o+="&#39;"; else o+=c; }
-  return o;
-}
 String slugDe(const String& fname){
   String s=fname; int b=s.lastIndexOf('/'); if(b>=0) s=s.substring(b+1);
   if(s.endsWith(".txt")) s=s.substring(0,s.length()-4); return s;
@@ -451,13 +455,15 @@ struct Config {
   bool apSimultaneo = false;    // si true: al conectar a WiFi (STA) ADEMAS levanta su propio AP (opt-in)
   bool deteccionLocal = true;   // leer sensores propios si/no
   int loraSF = 9;               // spreading factor
-  // LIMITACION CONOCIDA (seguridad): el token viaja en texto plano dentro de CADA trama,
-  // asi que NO es autenticacion criptografica: quien escuche una trama por radio aprende el
-  // token y podria inyectar comandos. Sirve para evitar interferencia entre nodos ajenas,
-  // no contra un atacante decidido. Se acepta a proposito: es un proyecto educativo en entorno
-  // fisico controlado y el RTC deriva varios minutos, lo que haria poco fiable un esquema con
-  // marca de tiempo (HMAC + ventana). Si algun dia se requiere seguridad real, ver nota en la RX.
-  String loraToken = "7A3F";    // token editable
+  // LoRa tiene DOS modos de autenticacion (loraAuthModo): 0=Token, 1=MAC+anti-replay.
+  //  - Token (0): el token viaja en texto plano en CADA trama -> NO es criptografico; quien
+  //    escuche una trama aprende el token y puede inyectar comandos. Solo filtra interferencia.
+  //  - MAC (1): la clave de red NUNCA viaja; cada trama lleva HMAC-SHA256 truncado + un contador
+  //    por origen con ventana anti-replay. Usa CONTADOR, no reloj (el RTC puede derivar).
+  // Ambos extremos deben usar el MISMO modo para entenderse (migracion por tandas).
+  uint8_t loraAuthModo = 0;     // 0=Token, 1=MAC
+  String claveRed = "";         // clave de red compartida (modo MAC); SECRETO: solo NVS, no va a SD
+  String loraToken = "7A3F";    // token editable (modo Token)
   uint8_t relayTtl = 3;         // saltos maximos de retransmision por nodos (malla)
   String webUser = DEF_WEB_USER;   // usuario del portal (editable)
   String webPass = DEF_WEB_PASS;   // clave del portal (editable)
@@ -576,10 +582,9 @@ String cfgACuerpo(){
   s+="ap_simultaneo:"+String(cfg.apSimultaneo?1:0)+"\n";
   s+="deteccion_local:"+String(cfg.deteccionLocal?1:0)+"\n";
   s+="lora_sf:"+String(cfg.loraSF)+"\n";
-  s+="lora_token:"+cfg.loraToken+"\n";
+  // secretos (lora_token, web_pass, tg_token, ntfy_topico) NO se espejan a SD: solo viven en NVS, asi no quedan legibles via /sd-file
   s+="relay_ttl:"+String(cfg.relayTtl)+"\n";
-  s+="web_user:"+cfg.webUser+"\n";
-  s+="web_pass:"+cfg.webPass+"\n";
+  s+="web_user:"+cfg.webUser+"\n";  // web_pass es secreto: NO agregar aca, va solo a NVS
   s+="bienvenida:"+cfg.bienvenida+"\n";
   s+="tema:"+cfg.tema+"\n";
   s+="bienvenida_alt:"+String(cfg.bienvenidaAlterna?1:0)+"\n";
@@ -610,11 +615,11 @@ String cfgACuerpo(){
   // ntfy
   s+="ntfy_activo:"+String(cfg.ntfyActivo?1:0)+"\n";
   s+="ntfy_servidor:"+cfg.ntfyServidor+"\n";
-  s+="ntfy_topico:"+cfg.ntfyTopico+"\n";
+  // ntfy_topico es secreto: NO agregar aca, va solo a NVS
   s+="ntfy_https:"+String(cfg.ntfyHTTPS?1:0)+"\n";
   // telegram
   s+="tg_activo:"+String(cfg.tgActivo?1:0)+"\n";
-  s+="tg_token:"+cfg.tgToken+"\n";
+  // tg_token es secreto: NO agregar aca, va solo a NVS
   s+="tg_chatid:"+cfg.tgChatId+"\n";
   return s;
 }
@@ -632,6 +637,7 @@ void aplicarCuerpo(const String& cuerpo){
     else if(l.startsWith("ap_simultaneo:")) cfg.apSimultaneo=(l.substring(14).toInt()==1);
     else if(l.startsWith("deteccion_local:")) cfg.deteccionLocal=(l.substring(16).toInt()==1);
     else if(l.startsWith("lora_sf:")) cfg.loraSF=l.substring(8).toInt();
+    // secretos: se SIGUEN leyendo por compat (config.txt viejos pueden traerlos); NO quitar aunque cfgACuerpo ya no los escriba
     else if(l.startsWith("lora_token:")) cfg.loraToken=l.substring(11);
     else if(l.startsWith("relay_ttl:")){ int v=l.substring(10).toInt(); if(v<1)v=1; if(v>6)v=6; cfg.relayTtl=(uint8_t)v; }
     else if(l.startsWith("web_user:")) cfg.webUser=l.substring(9);
@@ -726,6 +732,8 @@ bool guardarEnFlash(){
   prefs.putBool("detLocal",cfg.deteccionLocal);
   prefs.putInt("loraSF",cfg.loraSF);
   prefs.putString("loraTok",cfg.loraToken);
+  prefs.putUChar("loraMod",cfg.loraAuthModo);
+  prefs.putString("claveRed",cfg.claveRed);
   prefs.putUChar("relayTtl",cfg.relayTtl);
   prefs.putString("webUser",cfg.webUser);
   prefs.putString("webPass",cfg.webPass);
@@ -782,6 +790,9 @@ bool leerDeFlash(){
     cfg.apSimultaneo=prefs.getBool("apSimul",false);
     cfg.loraSF=prefs.getInt("loraSF",9);
     cfg.loraToken=prefs.getString("loraTok","7A3F");
+    cfg.loraAuthModo=prefs.getUChar("loraMod",0);
+    cfg.claveRed=prefs.getString("claveRed","");
+    loraCtrReserva=prefs.getUInt("loraCtr",1); loraCtrTx=loraCtrReserva;   // reanudar contador (no reusar tras reinicio)
     cfg.relayTtl=prefs.getUChar("relayTtl",3); if(cfg.relayTtl<1)cfg.relayTtl=1; if(cfg.relayTtl>6)cfg.relayTtl=6;
     cfg.webUser=prefs.getString("webUser",DEF_WEB_USER);
     cfg.webPass=prefs.getString("webPass",DEF_WEB_PASS);
@@ -818,7 +829,6 @@ bool leerDeFlash(){
   prefs.end();
   return valido;
 }
-void borrarFlash(){ prefs.begin("cfg",false); prefs.clear(); prefs.end(); }
 
 bool guardarConfig();   // forward declaration
 void cargarConfig(){
@@ -1126,9 +1136,17 @@ const char PAGINA[] PROGMEM = R"HTML(
   <p id="import-info" class="info"></p>
   <hr style="border-color:var(--accent2);margin:16px 0 10px">
   <p class="info" style="margin:0 0 8px">&iquest;No ten&eacute;s el texto? Gener&aacute;lo en tu PC a partir de archivos <b>.ir</b> (Flipper Zero) o <b>.csv</b> (IRDB) con el script importador (requiere Python 3):</p>
-  <div class="opciones-grid">
-   <button class="opcion" onclick="bajarScriptIR('win')">Script importador Windows</button>
-   <button class="opcion" onclick="bajarScriptIR('linux')">Script importador GNU/Linux</button>
+  <div class="opciones-grid dos">
+   <button class="opcion" id="btn-scr-win" onclick="scriptToggle('win')">Script importador Windows</button>
+   <button class="opcion" id="btn-scr-lin" onclick="scriptToggle('lin')">Script importador GNU/Linux</button>
+  </div>
+  <div id="scr-win" style="display:none;margin-top:8px">
+   <a class="opcion" style="display:block;text-align:center;margin:4px auto" target="_blank" rel="noopener" href="https://gitlab.com/JamilGomez/wali-link/-/raw/main/scripts-ir/script-ir-windows.zip">Descarga desde GitLab</a>
+   <a class="opcion" style="display:block;text-align:center;margin:4px auto" target="_blank" rel="noopener" href="https://github.com/JamilMGomez/wali-link/raw/refs/heads/main/scripts-ir/script-ir-windows.zip">Descarga desde GitHub</a>
+  </div>
+  <div id="scr-lin" style="display:none;margin-top:8px">
+   <a class="opcion" style="display:block;text-align:center;margin:4px auto" target="_blank" rel="noopener" href="https://gitlab.com/JamilGomez/wali-link/-/raw/main/scripts-ir/script-ir-gnulinux.zip?inline=false">Descarga desde GitLab</a>
+   <a class="opcion" style="display:block;text-align:center;margin:4px auto" target="_blank" rel="noopener" href="https://github.com/JamilMGomez/wali-link/raw/refs/heads/main/scripts-ir/script-ir-gnulinux.zip">Descarga desde GitHub</a>
   </div>
  </div>
  <div id="ir-ayuda" style="display:none">
@@ -1324,15 +1342,24 @@ const char PAGINA[] PROGMEM = R"HTML(
  </div></details>
  <details class="aj-sec"><summary>Parametros de radio LoRa</summary>
  <div class="aj-body">
- <p class="info" style="color:var(--aviso)">Atencion: todos los nodos de la red deben tener el mismo Spreading Factor y el mismo Token, o dejaran de comunicarse.</p>
+ <p class="info" style="color:var(--aviso)">Atencion: todos los nodos de la red deben tener el mismo Spreading Factor y el mismo metodo de autenticacion (el mismo Token, o la misma clave de red en modo MAC), o dejaran de comunicarse.</p>
  <p class="info">Spreading Factor (6-12):</p>
  <input id="lora-sf" type="number" min="6" max="12" style="width:70px;padding:6px">
  <button class="ajustes-btn" onclick="guardarSF()">Guardar SF</button>
- <p class="info" style="margin-top:8px">Token (clave compartida):</p>
- <input id="lora-token" style="width:50%;padding:6px" placeholder="Token">
- <p class="info" style="margin-top:4px;font-size:.82em">El token guardado se muestra 15 s al abrir Ajustes y luego se oculta. Escribí uno nuevo para cambiarlo.</p>
- <button class="ajustes-btn" onclick="guardarToken()">Guardar token</button>
- <button class="ajustes-btn" onclick="generarToken()">Generar</button>
+ <p class="info" style="margin-top:8px">Metodo de autenticacion:</p>
+ <button class="ajustes-btn" id="auth-btn" onclick="authToggle()" style="width:100%;text-align:center">Autenticacion: Token</button>
+ <div id="auth-token" style="margin-top:8px">
+  <p class="info" style="font-size:.82em">Token en claro, compartido en cada trama. Filtra interferencia entre nodos, pero NO es seguridad real: quien escuche la radio lo aprende. El token guardado se muestra 15 s al abrir Ajustes.</p>
+  <input id="lora-token" style="width:50%;padding:6px" placeholder="Token">
+  <button class="ajustes-btn" onclick="guardarToken()">Usar Token</button>
+  <button class="ajustes-btn" onclick="generarToken()">Generar</button>
+ </div>
+ <div id="auth-mac" style="display:none;margin-top:8px">
+  <p class="info" style="font-size:.82em">MAC + anti-replay. La clave de red NUNCA viaja por el aire: cada trama lleva una firma HMAC y un contador contra reenvios. Mas seguro. Todos los nodos deben usar la MISMA clave y el MISMO modo. La clave guardada se muestra 15 s al abrir Ajustes.</p>
+  <input id="lora-clave" style="width:50%;padding:6px" placeholder="Clave de red (min 8)">
+  <button class="ajustes-btn" onclick="guardarClave()">Usar MAC + anti-replay</button>
+  <button class="ajustes-btn" onclick="generarClave()">Generar</button>
+ </div>
  <hr style="border-color:var(--accent2);margin:14px 0">
  <p class="info">Saltos maximos del relay / malla (TTL, 1-6):</p>
  <input id="lora-ttl" type="number" min="1" max="6" style="width:70px;padding:6px">
@@ -1993,14 +2020,18 @@ const char PAGINA[] PROGMEM = R"HTML(
    } else sep.style.display='none';
   }catch(e){ sep.style.display='none'; }
  }
- function verImportar(){ irShow(irImport); document.getElementById('import-info').textContent=''; }
- function bajarScriptIR(os){
-  // El .py es la herramienta (cross-platform); el lanzador (.bat/.sh) es lo que se
-  // arrastra o ejecuta. Se descargan los dos para el SO elegido.
-  const bajar=(url,nombre)=>{ const a=document.createElement('a'); a.href=url; a.download=nombre; document.body.appendChild(a); a.click(); a.remove(); };
-  bajar('/ir-script/py','convertir_ir.py');
-  if(os==='win') setTimeout(()=>bajar('/ir-script/bat','convertir_ir.bat'),500);
-  else           setTimeout(()=>bajar('/ir-script/sh','convertir_ir.sh'),500);
+ function verImportar(){ irShow(irImport); document.getElementById('import-info').textContent='';
+  // resetear el acordeon de descargas al re-entrar
+  document.getElementById('scr-win').style.display='none'; document.getElementById('scr-lin').style.display='none';
+  document.getElementById('btn-scr-win').style.background=''; document.getElementById('btn-scr-lin').style.background=''; }
+ function scriptToggle(os){
+  // Acordeon: abre las descargas del SO elegido y cierra las del otro (un solo panel visible).
+  const win=document.getElementById('scr-win'), lin=document.getElementById('scr-lin');
+  const bw=document.getElementById('btn-scr-win'), bl=document.getElementById('btn-scr-lin');
+  const yaWin=win.style.display==='block', yaLin=lin.style.display==='block';
+  win.style.display='none'; lin.style.display='none'; bw.style.background=''; bl.style.background='';
+  if(os==='win' && !yaWin){ win.style.display='block'; bw.style.background='var(--ok)'; }
+  if(os==='lin' && !yaLin){ lin.style.display='block'; bl.style.background='var(--ok)'; }
  }
  async function hacerImport(){
   const txt=document.getElementById('import-txt').value;
@@ -2044,10 +2075,6 @@ const char PAGINA[] PROGMEM = R"HTML(
   }catch(e){ alert('Error de red: '+e); }
  }
  function agregar(){ irShow(irDevAdd); }
- async function emitirCapturado(){
-  const r=await (await fetch('/api/ir-emitir-capturado')).json();
-  if(!r.ok) alert('No se pudo emitir: '+(r.msg||''));
- }
  let mapId=null, mapNombreBtn=null, mapCount=0;
  async function iniciarMapeo(){
   const n=prompt("Nombre del dispositivo nuevo:");
@@ -2277,7 +2304,7 @@ const char PAGINA[] PROGMEM = R"HTML(
    '<h4>De d&oacute;nde sacar los c&oacute;digos</h4>'+
    '<p>&bull; Flipper Zero (<b>.ir</b>): github.com/Lucaslhm/Flipper-IRDB<br>&bull; IRDB (<b>.csv</b>): github.com/probonopd/irdb</p>'+
    '<h4>Pasos</h4>'+
-   '<p>1. Descarg&aacute; el script para tu sistema. Baja el lanzador y <code>convertir_ir.py</code>: guard&aacute; <b>los dos en la misma carpeta</b>.</p>'+
+   '<p>1. Descarg&aacute; el <b>.zip</b> para tu sistema (desde GitLab o GitHub) y descomprim&iacute;lo: trae el lanzador y <code>convertir_ir.py</code> juntos en la misma carpeta.</p>'+
    '<p>2. <b>Windows:</b> arrastr&aacute; uno o varios archivos .ir / .csv sobre <code>convertir_ir.bat</code>.<br><b>Linux:</b> <code>./convertir_ir.sh control.ir</code> (dale permiso con <code>chmod +x</code> la primera vez).</p>'+
    '<p>3. Se genera <code>&lt;archivo&gt;_importar.txt</code> al lado. Abrilo, copi&aacute; el contenido y pegalo en el cuadro de Importar.</p>'+
    '<p class="info">El HEX/BITS que genera es el mismo valor que el nodo guarda al capturar por recepci&oacute;n IR, as&iacute; que un c&oacute;digo importado funciona igual que uno capturado en vivo. Si un bot&oacute;n usa un protocolo no soportado, se descarta al importar.</p>'+
@@ -2335,6 +2362,8 @@ const char PAGINA[] PROGMEM = R"HTML(
   const lc=await (await fetch('/api/lora-config')).json();
   document.getElementById('lora-sf').value=lc.sf;
   { const el=document.getElementById('lora-token'); el.value=''; el.placeholder=lc.token_set?'•••• (guardado · escribí para cambiar)':'Token'; }
+  { const ce=document.getElementById('lora-clave'); if(ce){ ce.value=''; ce.placeholder=lc.clave_set?'•••• (guardada · escribí para cambiar)':'Clave de red (min 8)'; } }
+  window._authSel=lc.authModo||0; if(typeof aplicarAuthUI==='function') aplicarAuthUI();
   if(document.getElementById('lora-ttl')) document.getElementById('lora-ttl').value=lc.ttl;
   // Credenciales: cargar el usuario actual (la clave nunca se trae)
   try{ const cr=await (await fetch('/api/credenciales')).json(); if(document.getElementById('cred-user')) document.getElementById('cred-user').value=cr.user; }catch(e){}
@@ -2366,13 +2395,15 @@ const char PAGINA[] PROGMEM = R"HTML(
  // Si el usuario edita el campo mientras tanto, no se pisa su texto.
  function revelarSecretos(){
   fetch('/api/secretos').then(function(r){return r.json();}).then(function(s){
-   var lt=document.getElementById('lora-token'), tt=document.getElementById('tg-token');
+   var lt=document.getElementById('lora-token'), tt=document.getElementById('tg-token'), cl=document.getElementById('lora-clave');
    if(lt && s.lora){ lt.value=s.lora; }
    if(tt && s.tg){ tt.value=s.tg; }
+   if(cl && s.clave){ cl.value=s.clave; }
    clearTimeout(window._secTO);
    window._secTO=setTimeout(function(){
     if(lt && s.lora && lt.value===s.lora){ lt.value=''; lt.placeholder='•••• (oculto · escribí para cambiar)'; }
     if(tt && s.tg && tt.value===s.tg){ tt.value=''; tt.placeholder='•••• (oculto · escribí para cambiar)'; }
+    if(cl && s.clave && cl.value===s.clave){ cl.value=''; cl.placeholder='•••• (oculta · escribí para cambiar)'; }
    },15000);
   }).catch(function(){});
  }
@@ -2390,6 +2421,25 @@ const char PAGINA[] PROGMEM = R"HTML(
   for(let i=0;i<4;i++) t+=chars[Math.floor(Math.random()*chars.length)];
   document.getElementById('lora-token').value=t;
  }
+ function aplicarAuthUI(){
+  const mac=(window._authSel===1);
+  const b=document.getElementById('auth-btn'); if(b) b.textContent='Autenticacion: '+(mac?'MAC + anti-replay':'Token');
+  const dt=document.getElementById('auth-token'); if(dt) dt.style.display=mac?'none':'block';
+  const dm=document.getElementById('auth-mac'); if(dm) dm.style.display=mac?'block':'none';
+ }
+ function authToggle(){ window._authSel=(window._authSel===1)?0:1; aplicarAuthUI(); }
+ function generarClave(){
+  const chars='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  let t=''; for(let i=0;i<24;i++) t+=chars[Math.floor(Math.random()*chars.length)];
+  document.getElementById('lora-clave').value=t;
+ }
+ async function guardarClave(){
+  const c=document.getElementById('lora-clave').value.trim();
+  if(c.length<8){ alert('La clave de red debe tener al menos 8 caracteres'); return; }
+  if(!confirm('Activar MAC + anti-replay. TODOS los nodos deben tener la MISMA clave y este modo, o dejaran de comunicarse. Continuar?')) return;
+  const r=await (await fetch('/api/set-clave-red?clave='+encodeURIComponent(c))).json();
+  if(r.ok){ window._authSel=1; aplicarAuthUI(); alert('Clave guardada y modo MAC + anti-replay activado. Ponelo tambien en los otros nodos.'); } else alert('No se pudo: '+(r.msg||''));
+ }
  async function guardarNtfy(){
   const p=new URLSearchParams({
    activo:document.getElementById('ntfy-activo').checked?'1':'0',
@@ -2406,7 +2456,6 @@ const char PAGINA[] PROGMEM = R"HTML(
   else alert('No se pudo: '+(r.msg||''));
  }
   // Telegram
-   function verAyudaTg(){ document.getElementById('tg-ayuda').style.display='block'; }
  async function guardarTg(){
   const p=new URLSearchParams({
    activo:document.getElementById('tg-activo').checked?'1':'0',
@@ -2451,9 +2500,9 @@ const char PAGINA[] PROGMEM = R"HTML(
  async function guardarToken(){
   const t=document.getElementById('lora-token').value.trim();
   if(!t){ alert('Poné un token'); return; }
-  if(!confirm('Cambiar el token reinicia el nodo. Recorda cambiarlo tambien en los otros nodos. Continuar?')) return;
+  if(!confirm('Usar Token como metodo. Recorda poner el MISMO token y modo en los otros nodos. Continuar?')) return;
   const r=await (await fetch('/api/set-lora-token?token='+encodeURIComponent(t))).json();
-  if(r.ok){ alert('Token guardado. Reiniciando...'); } else alert('No se pudo: '+(r.msg||''));
+  if(r.ok){ window._authSel=0; aplicarAuthUI(); alert('Token guardado y modo Token activado. Ponelo tambien en los otros nodos.'); } else alert('No se pudo: '+(r.msg||''));
  }
  async function guardarTtl(){
   const v=document.getElementById('lora-ttl').value;
@@ -3354,650 +3403,28 @@ cargar();
 </script></body></html>
 )SDSH";
 
-const char SCRIPT_PY[] PROGMEM = R"IRX42(
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-convertir_ir.py  -  Conversor de codigos IR al formato del firmware SNPP
-==========================================================================
-
-Convierte archivos de codigos infrarrojos de dos origenes populares al
-formato de texto que entiende la funcion "Importar dispositivo" de la placa:
-
-    nombre: TV Samsung Sala
-    columnas: 3
-    boton: Power | SAMSUNG | E0E040BF | 32
-    boton: Vol+  | SAMSUNG | E0E0E01F | 32
-
-Origenes soportados:
-  1) Flipper Zero  (.ir, senales "parsed")   -> repo flipper-irdb y similares
-  2) IRDB CSV      (.csv, probonopd/irdb)     -> functionname,protocol,device,subdevice,function
-
-El HEX/BITS que genera es EXACTAMENTE el valor canonico de la libreria
-IRremoteESP8266 (results.value / results.bits), que es lo que la placa
-guarda cuando captura por recepcion y lo que luego emite con irsend.send().
-Por eso un codigo importado se comporta igual que uno capturado en vivo.
-
-Los encoders son un port fiel de las funciones encodeXXX() de IRremoteESP8266.
-Ancla de verificacion: SAMSUNG addr 0x07 / cmd 0x02 -> E0E040BF (el ejemplo
-de la propia ayuda del firmware).  Ver --selftest.
-
-Uso tipico:
-    python3 convertir_ir.py control.ir
-    python3 convertir_ir.py tv_lg.csv --nombre "TV LG Sala" --columnas 3
-    python3 convertir_ir.py *.ir -o dispositivos.txt
-    python3 convertir_ir.py --selftest
-
-No necesita librerias externas: solo Python 3.6+.
-"""
-
-import sys
-import os
-import csv
-import argparse
-
-# Protocolos que la placa sabe EMITIR (protoDeTexto en el firmware).
-PROTOS_FIRMWARE = {"NEC", "SONY", "RC5", "RC6", "SAMSUNG", "PANASONIC",
-                   "JVC", "SHARP", "LG", "DENON", "PIONEER"}
-
-# Protocolos cuyo mapeo origen->address/command es directo y verificado.
-# Los que no estan aca se emiten igual pero se marcan como "a verificar".
-PROTOS_VERIFICADOS = {"NEC", "SONY", "RC5", "RC6", "SAMSUNG", "JVC", "SHARP"}
-
-
-# ---------------------------------------------------------------------------
-#  Utilidades de bits
-# ---------------------------------------------------------------------------
-def reverse_bits(v, n):
-    """Invierte el orden de los n bits bajos de v (como reverseBits de la lib)."""
-    r = 0
-    for _ in range(n):
-        r = (r << 1) | (v & 1)
-        v >>= 1
-    return r
-
-
-def sum_nibbles(data, count):
-    """Suma los 'count' nibbles bajos de data y devuelve el nibble bajo (nibbleonly)."""
-    s = 0
-    for _ in range(count):
-        s += data & 0xF
-        data >>= 4
-    return s & 0xF
-
-
-# ---------------------------------------------------------------------------
-#  Encoders  (port fiel de IRremoteESP8266: devuelven (value, bits))
-# ---------------------------------------------------------------------------
-def enc_nec(address, command, force_ext=False):
-    command &= 0xFF
-    command = reverse_bits(command, 8)
-    command = ((command << 8) + (command ^ 0xFF)) & 0xFFFF
-    if force_ext or address > 0xFF:                 # NEC extendido
-        address = reverse_bits(address & 0xFFFF, 16)
-        return (((address << 16) + command) & 0xFFFFFFFF, 32)
-    address = reverse_bits(address & 0xFF, 8)        # NEC normal
-    return (((address << 24) + ((address ^ 0xFF) << 16) + command) & 0xFFFFFFFF, 32)
-
-
-def enc_samsung(customer, command):
-    revc = reverse_bits(customer & 0xFF, 8)
-    revcmd = reverse_bits(command & 0xFF, 8)
-    val = ((revcmd ^ 0xFF) | (revcmd << 8) | (revc << 16) | (revc << 24)) & 0xFFFFFFFF
-    return (val, 32)
-
-
-def enc_sony(nbits, command, address, extended=0):
-    if nbits == 12:
-        result = address & 0x1F
-    elif nbits == 15:
-        result = address & 0xFF
-    elif nbits == 20:
-        result = (address & 0x1F) | ((extended & 0xFF) << 5)
-    else:
-        raise ValueError("Sony solo admite 12, 15 o 20 bits")
-    result = (result << 7) | (command & 0x7F)
-    return (reverse_bits(result, nbits), nbits)
-
-
-def enc_rc5(address, command, key_released=False):
-    # kRC5Bits = 12
-    return ((((1 if key_released else 0) << 11) | ((address & 0x1F) << 6) |
-             (command & 0x3F)), 12)
-
-
-def enc_rc5x(address, command, key_released=False):
-    # kRC5XBits = 13 ; el bit alto es el 7mo bit del comando
-    s2 = (command >> 6) & 1
-    base, _ = enc_rc5(address, command, key_released)
-    return (((s2 << 12) | base), 13)
-
-
-def enc_rc6(address, command):
-    # kRC6Mode0Bits = 20
-    return ((((address & 0xFFF) << 8) | (command & 0xFF)), 20)
-
-
-def enc_panasonic(device, subdevice, function, manufacturer=0x4004):
-    # kPanasonicManufacturer = 0x4004 (el que usa la libreria para decodear PANASONIC)
-    checksum = (device ^ subdevice ^ function) & 0xFF
-    val = ((manufacturer << 32) | ((device & 0xFF) << 24) |
-           ((subdevice & 0xFF) << 16) | ((function & 0xFF) << 8) | checksum)
-    return (val, 48)
-
-
-def enc_jvc(address, command):
-    return (reverse_bits(((command & 0xFF) << 8) | (address & 0xFF), 16), 16)
-
-
-def enc_sharp(address, command, expansion=1, check=0, msbfirst=False):
-    # kSharpAddressBits=5, kSharpCommandBits=8, kSharpBits=15
-    a = address & 0x1F
-    c = command & 0xFF
-    if not msbfirst:
-        a = reverse_bits(a, 5)
-        c = reverse_bits(c, 8)
-    return (((a << 10) | (c << 2) | ((expansion & 1) << 1) | (check & 1)), 15)
-
-
-def enc_denon(address, command):
-    # Denon usa el frame de Sharp con el bit de expansion en 0.
-    val, bits = enc_sharp(address, command, expansion=0, check=0)
-    return (val, bits)
-
-
-def enc_lg(address, command):
-    # kLgBits = 28 ; checksum = nibble de la suma de nibbles del comando
-    val = (((address & 0xFF) << 20) | ((command & 0xFFFF) << 4) |
-           sum_nibbles(command & 0xFFFF, 4))
-    return (val, 28)
-
-
-def enc_pioneer(address, command):
-    # Dos tramas NEC concatenadas (64 bits)
-    hi, _ = enc_nec((address >> 8) & 0xFF, address & 0xFF)
-    lo, _ = enc_nec((command >> 8) & 0xFF, command & 0xFF)
-    return (((hi << 32) | lo), 64)
-
-
-# ---------------------------------------------------------------------------
-#  Resultado de convertir un boton
-# ---------------------------------------------------------------------------
-class Boton:
-    __slots__ = ("nombre", "proto", "hexval", "bits", "verificado", "motivo")
-
-    def __init__(self, nombre, proto, hexval, bits, verificado):
-        self.nombre = nombre
-        self.proto = proto
-        self.hexval = hexval
-        self.bits = bits
-        self.verificado = verificado
-        self.motivo = ""
-
-
-def _ok(nombre, proto, value, bits):
-    return Boton(nombre, proto, "%X" % value, bits,
-                 proto in PROTOS_VERIFICADOS)
-
-
-def _descartar(nombre, motivo):
-    b = Boton(nombre, "", "", 0, False)
-    b.motivo = motivo
-    return b
-
-
-def sanear_nombre(n):
-    # El firmware separa el boton por '|', asi que el nombre no puede llevarlo.
-    return (n or "").replace("|", "/").replace("\n", " ").replace("\r", " ").strip()
-
-
-# ---------------------------------------------------------------------------
-#  Parser Flipper Zero (.ir)
-# ---------------------------------------------------------------------------
-# Mapa protocolo Flipper -> funcion de armado (recibe address_int, command_int)
-def _flipper_build(proto_flip, addr, cmd):
-    p = proto_flip.lower()
-    if p == "nec":
-        return ("NEC", enc_nec(addr & 0xFF, cmd & 0xFF))
-    if p in ("necext", "nec_ext"):
-        return ("NEC", enc_nec(addr & 0xFFFF, cmd & 0xFF, force_ext=True))
-    if p == "samsung32":
-        return ("SAMSUNG", enc_samsung(addr & 0xFF, cmd & 0xFF))
-    if p == "sirc":
-        return ("SONY", enc_sony(12, cmd, addr))
-    if p == "sirc15":
-        return ("SONY", enc_sony(15, cmd, addr))
-    if p == "sirc20":
-        dev = addr & 0x1F
-        ext = (addr >> 5) & 0xFF
-        return ("SONY", enc_sony(20, cmd, dev, ext))
-    if p == "rc5" or p == "rc5x":
-        if cmd > 0x3F:
-            return ("RC5", enc_rc5x(addr, cmd))
-        return ("RC5", enc_rc5(addr, cmd))
-    if p == "rc6":
-        return ("RC6", enc_rc6(addr, cmd))
-    return None  # protocolo no soportado
-
-
-def _le_bytes_to_int(texto):
-    """'04 00 00 00' -> 0x00000004 (little-endian)."""
-    partes = texto.split()
-    val = 0
-    for i, h in enumerate(partes):
-        val |= (int(h, 16) & 0xFF) << (8 * i)
-    return val
-
-
-def parse_flipper(texto):
-    """Devuelve (nombre_dispositivo_sugerido, [Boton,...])."""
-    botones = []
-    registro = {}
-
-    def cerrar(reg):
-        if not reg:
-            return
-        nombre = sanear_nombre(reg.get("name", ""))
-        if not nombre:
-            return
-        tipo = reg.get("type", "").lower()
-        if tipo and tipo != "parsed":
-            botones.append(_descartar(nombre, "senal '%s' (sin protocolo); la placa solo importa parsed" % tipo))
-            return
-        proto = reg.get("protocol", "")
-        if not proto:
-            botones.append(_descartar(nombre, "sin campo protocol"))
-            return
-        try:
-            addr = _le_bytes_to_int(reg.get("address", "0"))
-            cmd = _le_bytes_to_int(reg.get("command", "0"))
-        except ValueError:
-            botones.append(_descartar(nombre, "address/command ilegibles"))
-            return
-        res = _flipper_build(proto, addr, cmd)
-        if res is None:
-            botones.append(_descartar(nombre, "protocolo Flipper '%s' no emitible por la placa" % proto))
-            return
-        proto_fw, (value, bits) = res
-        botones.append(_ok(nombre, proto_fw, value, bits))
-
-    for linea in texto.splitlines():
-        s = linea.strip()
-        if s.startswith("#") or s == "":
-            # separador de registro
-            cerrar(registro)
-            registro = {}
-            continue
-        if ":" in s:
-            k, _, v = s.partition(":")
-            k = k.strip().lower()
-            v = v.strip()
-            if k in ("filetype", "version"):
-                continue
-            if k == "name":
-                # nuevo boton empieza con 'name'
-                cerrar(registro)
-                registro = {}
-            registro[k] = v
-    cerrar(registro)
-    return botones
-
-
-# ---------------------------------------------------------------------------
-#  Parser IRDB CSV
-# ---------------------------------------------------------------------------
-def _irdb_build(proto_irdb, device, subdevice, function):
-    p = proto_irdb.strip().lower()
-    sub = subdevice if (subdevice is not None and subdevice >= 0) else None
-
-    if p in ("nec1", "nec2", "nec"):
-        if sub is None:
-            return ("NEC", enc_nec(device, function))
-        # NEC extendido con los dos bytes de direccion iguales == trama Samsung.
-        # IRDB guarda los Samsung como NECx2 7,7; mismo valor pero la placa debe
-        # emitirlo con el timing de Samsung (cabecera 4.5ms), no el de NEC (9ms).
-        if sub == device:
-            return ("SAMSUNG", enc_samsung(device, function))
-        return ("NEC", enc_nec(device | (sub << 8), function, force_ext=True))
-    if p in ("necx1", "necx2", "necx", "nec_x"):
-        s = sub if sub is not None else 0
-        if s == device:
-            return ("SAMSUNG", enc_samsung(device, function))
-        return ("NEC", enc_nec(device | (s << 8), function, force_ext=True))
-    if p == "sony12":
-        return ("SONY", enc_sony(12, function, device))
-    if p == "sony15":
-        return ("SONY", enc_sony(15, function, device))
-    if p == "sony20":
-        return ("SONY", enc_sony(20, function, device, sub or 0))
-    if p == "rc5":
-        if function > 0x3F:
-            return ("RC5", enc_rc5x(device, function))
-        return ("RC5", enc_rc5(device, function))
-    if p in ("rc5x", "rc5-7f"):
-        return ("RC5", enc_rc5x(device, function))
-    if p in ("rc6", "rc6-6-20", "rc6-m0"):
-        return ("RC6", enc_rc6(device, function))
-    if p == "jvc":
-        return ("JVC", enc_jvc(device, function))
-    if p in ("sharp", "sharp2", "sharp{1}", "sharpdvd"):
-        return ("SHARP", enc_sharp(device, function))
-    if p in ("panasonic", "panasonic2", "panasonic_old"):
-        return ("PANASONIC", enc_panasonic(device, sub or 0, function))
-    if p in ("denon", "denon-k", "denon2", "denon1"):
-        return ("DENON", enc_denon(device, function))
-    if p in ("pioneer",):
-        return ("PIONEER", enc_pioneer(device, function))
-    return None
-
-
-def parse_irdb_csv(texto):
-    botones = []
-    # IRDB usa cabecera: functionname,protocol,device,subdevice,function
-    lector = csv.DictReader(texto.splitlines())
-    campos = [c.lower() for c in (lector.fieldnames or [])]
-    if "functionname" not in campos or "protocol" not in campos:
-        raise ValueError("no parece un CSV de IRDB (faltan columnas functionname/protocol)")
-
-    # Normalizamos el acceso sin importar mayusculas en la cabecera
-    def g(fila, clave):
-        for k in fila:
-            if k and k.lower() == clave:
-                return fila[k]
-        return None
-
-    for fila in lector:
-        nombre = sanear_nombre(g(fila, "functionname") or "")
-        if not nombre:
-            continue
-        proto = (g(fila, "protocol") or "").strip()
-        try:
-            device = int(g(fila, "device") or 0)
-            sub_raw = g(fila, "subdevice")
-            subdevice = int(sub_raw) if (sub_raw not in (None, "",) ) else -1
-            function = int(g(fila, "function") or 0)
-        except ValueError:
-            botones.append(_descartar(nombre, "device/subdevice/function no numericos"))
-            continue
-        res = _irdb_build(proto, device, subdevice, function)
-        if res is None:
-            botones.append(_descartar(nombre, "protocolo IRDB '%s' no soportado por la placa" % proto))
-            continue
-        proto_fw, (value, bits) = res
-        botones.append(_ok(nombre, proto_fw, value, bits))
-    return botones
-
-
-# ---------------------------------------------------------------------------
-#  Deteccion de formato
-# ---------------------------------------------------------------------------
-def detectar_formato(ruta, texto):
-    ext = os.path.splitext(ruta)[1].lower()
-    if ext == ".ir":
-        return "flipper"
-    if ext == ".csv":
-        return "irdb"
-    cab = texto.lstrip()[:400].lower()
-    if "filetype:" in cab or "type: parsed" in cab or "\nprotocol:" in ("\n" + cab):
-        return "flipper"
-    if "functionname" in cab and "protocol" in cab:
-        return "irdb"
-    # Ultimo recurso: si tiene comas y una cabecera CSV
-    if "," in cab.splitlines()[0] if cab.splitlines() else False:
-        return "irdb"
-    return "flipper"
-
-
-# ---------------------------------------------------------------------------
-#  Armado del bloque del firmware
-# ---------------------------------------------------------------------------
-def construir_bloque(nombre_disp, botones, columnas):
-    validos = [b for b in botones if b.hexval]
-    lineas = []
-    lineas.append("nombre: " + nombre_disp)
-    lineas.append("columnas: " + str(columnas))
-    for b in validos:
-        lineas.append("boton: %s | %s | %s | %d" % (b.nombre, b.proto, b.hexval, b.bits))
-    return "\n".join(lineas) + "\n"
-
-
-def nombre_desde_archivo(ruta):
-    base = os.path.splitext(os.path.basename(ruta))[0]
-    return base.replace("_", " ").strip() or "Dispositivo"
-
-
-# ---------------------------------------------------------------------------
-#  Autotest  (anclas verificadas contra la libreria / ayuda del firmware)
-# ---------------------------------------------------------------------------
-def selftest():
-    casos = []
-
-    def chk(desc, got, value_hex, bits):
-        v, b = got
-        ok = ("%X" % v == value_hex) and (b == bits)
-        casos.append((ok, desc, "%X/%d" % (v, b), "%s/%d" % (value_hex, bits)))
-
-    # Ancla principal: ejemplo de la ayuda del firmware
-    chk("SAMSUNG addr07 cmd02", enc_samsung(0x07, 0x02), "E0E040BF", 32)
-    # Validacion estructural NEC: byte0=addr_rev, byte1=~addr_rev, byte2=cmd_rev, byte3=~cmd_rev
-    v, _ = enc_nec(0x04, 0x08)
-    b0 = (v >> 24) & 0xFF; b1 = (v >> 16) & 0xFF; b2 = (v >> 8) & 0xFF; b3 = v & 0xFF
-    casos.append(((b0 == reverse_bits(0x04, 8) and b1 == (b0 ^ 0xFF)
-                   and b2 == reverse_bits(0x08, 8) and b3 == (b2 ^ 0xFF)),
-                  "NEC estructura addr04 cmd08", "%08X" % v, "ok"))
-    # Sony 12: reversibilidad del armado
-    v, bits = enc_sony(12, 0x15, 0x01)
-    casos.append((bits == 12 and v == reverse_bits((0x01 << 7) | 0x15, 12),
-                  "SONY12 addr01 cmd15", "%X/%d" % (v, bits), "ok"))
-    # JVC: reversibilidad
-    v, bits = enc_jvc(0x03, 0xC0)
-    casos.append((bits == 16 and v == reverse_bits((0xC0 << 8) | 0x03, 16),
-                  "JVC addr03 cmdC0", "%X/%d" % (v, bits), "ok"))
-    # RC6 mode0 estructura
-    v, bits = enc_rc6(0x00, 0x0C)
-    casos.append((bits == 20 and v == 0x0C, "RC6 addr00 cmd0C", "%X/%d" % (v, bits), "C/20"))
-    # RC5 estructura
-    v, bits = enc_rc5(0x05, 0x35)
-    casos.append((bits == 12 and v == (((0x05 & 0x1F) << 6) | (0x35 & 0x3F)),
-                  "RC5 addr05 cmd35", "%X/%d" % (v, bits), "ok"))
-    # Sharp estructura (5b addr rev, 8b cmd rev, exp=1)
-    v, bits = enc_sharp(0x01, 0x40)
-    esperado = (reverse_bits(0x01, 5) << 10) | (reverse_bits(0x40, 8) << 2) | (1 << 1) | 0
-    casos.append((bits == 15 and v == esperado, "SHARP addr01 cmd40", "%X/%d" % (v, bits), "ok"))
-    # Pioneer: dos NEC
-    v, bits = enc_pioneer(0xA55A, 0x1CE3)
-    hi, _ = enc_nec(0xA5, 0x5A); lo, _ = enc_nec(0x1C, 0xE3)
-    casos.append((bits == 64 and v == ((hi << 32) | lo), "PIONEER pares", "%X/%d" % (v, bits), "ok"))
-    # Samsung round-trip adicional (addr E0 ya probado); addr 0x07 cmd 0x47
-    v, bits = enc_samsung(0x07, 0x47)
-    casos.append((bits == 32 and ((v >> 24) & 0xFF) == 0xE0 and (v & 0xFF) == (reverse_bits(0x47,8) ^ 0xFF),
-                  "SAMSUNG addr07 cmd47", "%X/%d" % (v, bits), "ok"))
-
-    # Prueba de parser Flipper end-to-end contra el ejemplo del firmware
-    flip = ("Filetype: IR signals file\nVersion: 1\n#\n"
-            "name: Power\ntype: parsed\nprotocol: Samsung32\n"
-            "address: 07 00 00 00\ncommand: 02 00 00 00\n#\n")
-    bts = parse_flipper(flip)
-    casos.append((len(bts) == 1 and bts[0].proto == "SAMSUNG" and bts[0].hexval == "E0E040BF"
-                  and bts[0].bits == 32, "Flipper->SAMSUNG E0E040BF",
-                  bts[0].hexval if bts else "-", "E0E040BF"))
-
-    # Prueba de parser IRDB end-to-end (NEC)
-    irdb = "functionname,protocol,device,subdevice,function\nKEY_POWER,NEC1,4,-1,8\n"
-    bts = parse_irdb_csv(irdb)
-    vnec, _ = enc_nec(4, 8)
-    casos.append((len(bts) == 1 and bts[0].proto == "NEC" and bts[0].hexval == "%X" % vnec,
-                  "IRDB NEC1 dev4 fn8", bts[0].hexval if bts else "-", "%X" % vnec))
-
-    ok_total = all(c[0] for c in casos)
-    print("=== AUTOTEST convertir_ir.py ===")
-    for ok, desc, got, exp in casos:
-        print("  [%s] %-28s got=%-14s esperado=%s" % ("OK " if ok else "FALLA", desc, got, exp))
-    print("Resultado:", "TODO OK" if ok_total else "HAY FALLAS")
-    return 0 if ok_total else 1
-
-
-# ---------------------------------------------------------------------------
-#  Programa principal
-# ---------------------------------------------------------------------------
-def procesar_archivo(ruta, nombre_forzado, columnas):
-    with open(ruta, "r", encoding="utf-8", errors="replace") as f:
-        texto = f.read()
-    fmt = detectar_formato(ruta, texto)
-    if fmt == "irdb":
-        botones = parse_irdb_csv(texto)
-    else:
-        botones = parse_flipper(texto)
-    nombre = nombre_forzado or nombre_desde_archivo(ruta)
-    return fmt, nombre, botones
-
-
-def main(argv=None):
-    ap = argparse.ArgumentParser(
-        description="Convierte codigos IR (Flipper .ir / IRDB .csv) al formato de importacion de la placa SNPP.")
-    ap.add_argument("archivos", nargs="*", help="archivos .ir o .csv a convertir")
-    ap.add_argument("-o", "--salida", help="archivo de salida (por defecto: pantalla)")
-    ap.add_argument("-n", "--nombre", help="nombre del dispositivo (por defecto: nombre del archivo)")
-    ap.add_argument("-c", "--columnas", type=int, default=3, help="columnas del control 2-4 (def. 3)")
-    ap.add_argument("--selftest", action="store_true", help="corre las pruebas internas y sale")
-    args = ap.parse_args(argv)
-
-    if args.selftest:
-        return selftest()
-
-    if not args.archivos:
-        ap.print_help()
-        return 1
-
-    columnas = args.columnas if 2 <= args.columnas <= 4 else 3
-    bloques = []
-    total_ok = 0
-    total_desc = 0
-    avisos_verificar = []
-    descartes = []
-
-    # Si hay un solo archivo, se permite --nombre; con varios, cada uno usa su nombre.
-    nombre_forzado_global = args.nombre if len(args.archivos) == 1 else None
-
-    for ruta in args.archivos:
-        if not os.path.isfile(ruta):
-            sys.stderr.write("AVISO: no existe '%s', se omite\n" % ruta)
-            continue
-        try:
-            fmt, nombre, botones = procesar_archivo(ruta, nombre_forzado_global, columnas)
-        except Exception as e:
-            sys.stderr.write("AVISO: no se pudo procesar '%s': %s\n" % (ruta, e))
-            continue
-
-        validos = [b for b in botones if b.hexval]
-        if not validos:
-            sys.stderr.write("AVISO: '%s' no produjo botones validos\n" % ruta)
-        else:
-            bloques.append(construir_bloque(nombre, botones, columnas))
-        total_ok += len(validos)
-
-        for b in botones:
-            if not b.hexval:
-                total_desc += 1
-                descartes.append("%s / %s: %s" % (nombre, b.nombre, b.motivo))
-            elif not b.verificado:
-                avisos_verificar.append("%s / %s (%s)" % (nombre, b.nombre, b.proto))
-
-    salida_texto = "\n".join(bloques)
-
-    if args.salida and salida_texto:
-        with open(args.salida, "w", encoding="utf-8") as f:
-            f.write(salida_texto)
-        print("Escrito en: %s" % args.salida)
-    elif salida_texto:
-        sys.stdout.write(salida_texto)
-
-    # Resumen por stderr para no ensuciar la salida pegable
-    sys.stderr.write("\n--- Resumen ---\n")
-    sys.stderr.write("Botones validos: %d\n" % total_ok)
-    sys.stderr.write("Descartados:     %d\n" % total_desc)
-    if avisos_verificar:
-        sys.stderr.write("\nA VERIFICAR (protocolo correcto pero mapeo menos probado; probalos contra el equipo real):\n")
-        for a in avisos_verificar:
-            sys.stderr.write("  - %s\n" % a)
-    if descartes:
-        sys.stderr.write("\nDescartados en detalle:\n")
-        for d in descartes:
-            sys.stderr.write("  - %s\n" % d)
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
-)IRX42";
-
-const char SCRIPT_BAT[] PROGMEM = R"IRX42(
-@echo off
-rem ============================================================
-rem  convertir_ir.bat  -  Lanzador para Windows
-rem  Arrastra uno o varios archivos .ir / .csv sobre este .bat,
-rem  o ejecutalo desde la terminal:  convertir_ir.bat control.ir
-rem  La salida se guarda como <archivo>_importar.txt al lado del
-rem  primer archivo, lista para pegar en "Importar dispositivo".
-rem ============================================================
-setlocal
-set "PY=py"
-where py >nul 2>nul || set "PY=python"
-
-if "%~1"=="" (
-  echo.
-  echo  Arrastra un archivo .ir o .csv sobre este .bat,
-  echo  o usa la terminal:  convertir_ir.bat archivo.ir
-  echo.
-  pause
-  exit /b 0
-)
-
-%PY% "%~dp0convertir_ir.py" %* -o "%~dpn1_importar.txt"
-echo.
-echo  Salida guardada en: %~dpn1_importar.txt
-echo.
-pause
-)IRX42";
-
-const char SCRIPT_SH[] PROGMEM = R"IRX42(
-#!/usr/bin/env bash
-# ============================================================
-#  convertir_ir.sh  -  Lanzador para GNU/Linux
-#  Uso:   ./convertir_ir.sh control.ir
-#         ./convertir_ir.sh *.csv
-#  La salida se guarda como <archivo>_importar.txt al lado del
-#  primer archivo, lista para pegar en "Importar dispositivo".
-# ============================================================
-set -e
-DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-
-if ! command -v python3 >/dev/null 2>&1; then
-  echo "Falta Python 3. Instalalo con: sudo apt install python3" >&2
-  exit 1
-fi
-
-if [ "$#" -eq 0 ]; then
-  echo "Uso: $(basename "$0") archivo.ir [mas archivos...]"
-  echo "     $(basename "$0") *.csv"
-  exit 0
-fi
-
-# Nombre de salida a partir del primer archivo
-primero="$1"
-base="${primero%.*}"
-salida="${base}_importar.txt"
-
-python3 "$DIR/convertir_ir.py" "$@" -o "$salida"
-echo ""
-echo "Salida guardada en: $salida"
-)IRX42";
-
 
 // --- IR TX ---
 const uint16_t IR_TX_PIN = 25;
 IRsend irsend(IR_TX_PIN);
 IRac acCtrl(IR_TX_PIN);
+
+// Carga acCtrl.next para una emision de aire: centraliza los campos fijos (celsius, model,
+// light/econo/filter/beep/sleep) y traduce modo/ventilador de texto. Reemplaza 3 bloques iguales.
+void setAcNext(decode_type_t vendor, bool power, int tempC, const String& modo, const String& fan,
+               bool swingV, bool swingH, bool turbo, bool quiet, bool clean){
+  acCtrl.next.protocol=vendor; acCtrl.next.model=1;
+  acCtrl.next.power=power; acCtrl.next.celsius=true; acCtrl.next.degrees=tempC;
+  acCtrl.next.mode=(modo=="frio")?stdAc::opmode_t::kCool:(modo=="calor")?stdAc::opmode_t::kHeat:
+                   (modo=="seco")?stdAc::opmode_t::kDry:(modo=="vent")?stdAc::opmode_t::kFan:stdAc::opmode_t::kAuto;
+  acCtrl.next.fanspeed=(fan=="bajo")?stdAc::fanspeed_t::kLow:(fan=="medio")?stdAc::fanspeed_t::kMedium:
+                       (fan=="alto")?stdAc::fanspeed_t::kHigh:stdAc::fanspeed_t::kAuto;
+  acCtrl.next.swingv=swingV?stdAc::swingv_t::kAuto:stdAc::swingv_t::kOff;
+  acCtrl.next.swingh=swingH?stdAc::swingh_t::kAuto:stdAc::swingh_t::kOff;
+  acCtrl.next.turbo=turbo; acCtrl.next.quiet=quiet; acCtrl.next.clean=clean;
+  acCtrl.next.light=false; acCtrl.next.econo=false; acCtrl.next.filter=false;
+  acCtrl.next.beep=false; acCtrl.next.sleep=-1;
+}
 
 // --- Sensores de incendio ---
 const uint8_t MQ2_PIN     = 36;   // humo (analogico, via divisor)
@@ -4149,17 +3576,7 @@ String enviarAire(const String& id, const String& btn){
   }
   decode_type_t vendor=acProtoDeTexto(acp);
   if(vendor==decode_type_t::UNKNOWN) return "{\"ok\":false,\"msg\":\"protocolo de aire no soportado\"}";
-  acCtrl.next.protocol=vendor; acCtrl.next.model=1;
-  acCtrl.next.power=(pw=="on"); acCtrl.next.celsius=true; acCtrl.next.degrees=tp.toInt();
-  acCtrl.next.mode=(md=="frio")?stdAc::opmode_t::kCool:(md=="calor")?stdAc::opmode_t::kHeat:
-                   (md=="seco")?stdAc::opmode_t::kDry:(md=="vent")?stdAc::opmode_t::kFan:stdAc::opmode_t::kAuto;
-  acCtrl.next.fanspeed=(fn=="bajo")?stdAc::fanspeed_t::kLow:(fn=="medio")?stdAc::fanspeed_t::kMedium:
-                       (fn=="alto")?stdAc::fanspeed_t::kHigh:stdAc::fanspeed_t::kAuto;
-  acCtrl.next.swingv=(sv=="on")?stdAc::swingv_t::kAuto:stdAc::swingv_t::kOff;
-  acCtrl.next.swingh=(sh=="on")?stdAc::swingh_t::kAuto:stdAc::swingh_t::kOff;
-  acCtrl.next.turbo=(tb=="on"); acCtrl.next.quiet=(qt=="on"); acCtrl.next.clean=(cl=="on");
-  acCtrl.next.light=false; acCtrl.next.econo=false; acCtrl.next.filter=false;
-  acCtrl.next.beep=false; acCtrl.next.sleep=-1;
+  setAcNext(vendor, pw=="on", tp.toInt(), md, fn, sv=="on", sh=="on", tb=="on", qt=="on", cl=="on");
   bool ok=acCtrl.sendAc();
   if(!ok) return "{\"ok\":false,\"msg\":\"no se pudo emitir para este aire\"}";
   guardarEstadoAire(id,nombre,columnas,acp,pw,tp,md,fn,sv,sh,tb,qt,cl);
@@ -4202,16 +3619,7 @@ String enviarAireManual(const String& id, const String& estadoTxt){
   f.close();
   decode_type_t vendor=acProtoDeTexto(acp);
   if(vendor==decode_type_t::UNKNOWN) return "{\"ok\":false,\"msg\":\"protocolo de aire no soportado\"}";
-  acCtrl.next.protocol=vendor; acCtrl.next.model=1;
-  acCtrl.next.power=(pw=="on"); acCtrl.next.celsius=true; acCtrl.next.degrees=tp;
-  acCtrl.next.mode=(md=="frio")?stdAc::opmode_t::kCool:(md=="calor")?stdAc::opmode_t::kHeat:
-                   (md=="seco")?stdAc::opmode_t::kDry:(md=="vent")?stdAc::opmode_t::kFan:stdAc::opmode_t::kAuto;
-  acCtrl.next.fanspeed=(fnS=="bajo")?stdAc::fanspeed_t::kLow:(fnS=="medio")?stdAc::fanspeed_t::kMedium:
-                       (fnS=="alto")?stdAc::fanspeed_t::kHigh:stdAc::fanspeed_t::kAuto;
-  acCtrl.next.swingv=stdAc::swingv_t::kOff; acCtrl.next.swingh=stdAc::swingh_t::kOff;
-  acCtrl.next.turbo=false; acCtrl.next.quiet=false; acCtrl.next.clean=false;
-  acCtrl.next.light=false; acCtrl.next.econo=false; acCtrl.next.filter=false;
-  acCtrl.next.beep=false; acCtrl.next.sleep=-1;
+  setAcNext(vendor, pw=="on", tp, md, fnS, false, false, false, false, false);
   bool ok=acCtrl.sendAc();
   if(!ok) return "{\"ok\":false,\"msg\":\"no se pudo emitir para este aire\"}";
   String tpStr=String(tp);
@@ -4473,14 +3881,64 @@ uint16_t leerHumo(){
   uint32_t s=0; for(uint8_t i=0;i<8;i++){ s+=analogRead(MQ2_PIN); } return s/8;
 }
 
+// ===================== Autenticacion LoRa: MAC + anti-replay (modo 1) =====================
+// HMAC-SHA256 del cuerpo de la trama, con la clave de red (que no viaja). Truncado a 8 bytes
+// (64 bits, 16 hex): resistencia a falsificacion de sobra para este enlace y mantiene la trama corta.
+String hmacTrunc(const String& cuerpo){
+  uint8_t out[32];
+  mbedtls_md_context_t ctx; mbedtls_md_init(&ctx);
+  const mbedtls_md_info_t* info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+  if(!info || mbedtls_md_setup(&ctx,info,1)!=0){ mbedtls_md_free(&ctx); return ""; }
+  mbedtls_md_hmac_starts(&ctx,(const uint8_t*)cfg.claveRed.c_str(),cfg.claveRed.length());
+  mbedtls_md_hmac_update(&ctx,(const uint8_t*)cuerpo.c_str(),cuerpo.length());
+  mbedtls_md_hmac_finish(&ctx,out);
+  mbedtls_md_free(&ctx);
+  static const char* H="0123456789abcdef";
+  String s; s.reserve(16);
+  for(int i=0;i<8;i++){ s+=H[out[i]>>4]; s+=H[out[i]&0x0F]; }
+  return s;
+}
+// Siguiente contador de envio. Reserva bloques en NVS (no escribe flash en cada trama) y usa un
+// handle Preferences propio para no pisar el 'prefs' global que pueda estar abierto en otra tarea.
+uint32_t proximoCtr(){
+  uint32_t v; bool reservar=false; uint32_t nuevaReserva=0;
+  portENTER_CRITICAL(&loraCtrMux);
+  if(loraCtrTx>=loraCtrReserva){ loraCtrReserva=loraCtrTx+LORA_CTR_BLOQUE; nuevaReserva=loraCtrReserva; reservar=true; }
+  v=loraCtrTx++;
+  portEXIT_CRITICAL(&loraCtrMux);
+  // La escritura NVS de la reserva va FUERA de la seccion critica (no se puede escribir flash adentro).
+  if(reservar){ Preferences p; p.begin("cfg",false); p.putUInt("loraCtr",nuevaReserva); p.end(); }
+  return v;
+}
+// Ventana anti-replay por origen. 1=nuevo (aceptar), 0=reintento del ultimo ctr, -1=replay/viejo.
+// Solo se aplica a comandos DIRECTOS; los frames de relay ya dedupan por msgId.
+int antiReplay(const String& origen, uint32_t ctr){
+  int idx=-1;
+  for(int i=0;i<ARW_MAX;i++) if(arw[i].origen==origen){ idx=i; break; }
+  if(idx<0){ idx=arwIdx; arwIdx=(arwIdx+1)%ARW_MAX; arw[idx].origen=origen; arw[idx].ult=ctr; arw[idx].mapa=1; return 1; }
+  uint32_t ult=arw[idx].ult;
+  if(ctr>ult){ uint32_t d=ctr-ult; arw[idx].mapa=(d>=ARW_VENTANA)?1u:((arw[idx].mapa<<d)|1u); arw[idx].ult=ctr; return 1; }
+  if(ctr==ult) return 0;                         // reintento del mas reciente
+  uint32_t off=ult-ctr;
+  if(off>=ARW_VENTANA) return -1;                 // fuera de ventana (demasiado viejo)
+  if(arw[idx].mapa&(1UL<<off)) return -1;         // ya visto -> replay
+  arw[idx].mapa|=(1UL<<off); return 1;            // dentro de ventana, no visto -> aceptar
+}
+// Arma la trama completa (6 campos) segun el modo: Token -> token+crc16 ; MAC -> contador+HMAC.
+// El layout de campos es identico (origen#destino#AUTH#cmd#arg#TRAILER); cambia que va en AUTH/TRAILER.
+String armarTrama(const String& origen, const String& destino, const String& cmd, const String& arg){
+  String auth   = (cfg.loraAuthModo==1) ? String(proximoCtr()) : cfg.loraToken;
+  String cuerpo = origen+"#"+destino+"#"+auth+"#"+cmd+"#"+arg;
+  String tr     = (cfg.loraAuthModo==1) ? hmacTrunc(cuerpo) : String(crc16(cuerpo),HEX);
+  return cuerpo+"#"+tr;
+}
+
 // Envia una emergencia por LoRa como BROADCAST (destino '*'): todos los nodos
 // la aceptan. Antes se enviaba un frame dirigido a cada peer, lo que hacia que
 // cada receptora rechazara los dirigidos a las OTRAS con "no es para mi".
 void enviarEmergenciaLoRa(){
   if(!loraOk) return;
-  String cuerpo = cfg.miId+"#*#"+cfg.loraToken+"#EMERGENCIA#incendio";
-  uint16_t crc = crc16(cuerpo);
-  LoRa.beginPacket(); LoRa.print(cuerpo+"#"+String(crc,HEX)); LoRa.endPacket();
+  LoRa.beginPacket(); LoRa.print(armarTrama(cfg.miId,"*","EMERGENCIA","incendio")); LoRa.endPacket();
   LoRa.receive();
   DBGLN("Emergencia enviada (broadcast *)");
 }
@@ -4490,9 +3948,7 @@ void enviarEmergenciaLoRa(){
 // por timeout en las receptoras.
 void enviarFinEmergenciaLoRa(){
   if(!loraOk) return;
-  String cuerpo = cfg.miId+"#*#"+cfg.loraToken+"#EMERGENCIA_FIN#fin";
-  uint16_t crc = crc16(cuerpo);
-  LoRa.beginPacket(); LoRa.print(cuerpo+"#"+String(crc,HEX)); LoRa.endPacket();
+  LoRa.beginPacket(); LoRa.print(armarTrama(cfg.miId,"*","EMERGENCIA_FIN","fin")); LoRa.endPacket();
   LoRa.receive();
   DBGLN("Fin de emergencia enviado (broadcast *)");
 }
@@ -4726,9 +4182,7 @@ void responderEstado(const String& destino){
   estado += ",wifi:";
   estado += (modoRed==MODO_STA) ? "conectado" : "modoAP";
 
-  String cuerpo = cfg.miId+"#"+destino+"#"+cfg.loraToken+"#ESTADO_RESP#"+estado;
-  uint16_t crc = crc16(cuerpo);
-  String msg = cuerpo + "#" + String(crc,HEX);
+  String msg = armarTrama(cfg.miId,destino,"ESTADO_RESP",estado);
 
   delay(50);              // pequeña pausa: le damos tiempo al que pregunto a ponerse a escuchar
   LoRa.beginPacket();
@@ -4780,9 +4234,7 @@ int agregarEventoMsg(const String& tipo, const String& encab, const String& cuer
 // Enviar un mensaje/comando libre por LoRa a el otro nodo
 bool enviarLoRaComando(const String& destino, const String& comando, const String& arg){
   if(!loraOk) return false;
-  String cuerpo = cfg.miId+"#"+destino+"#"+cfg.loraToken+"#"+comando+"#"+arg;
-  uint16_t crc = crc16(cuerpo);
-  String msg = cuerpo + "#" + String(crc,HEX);
+  String msg = armarTrama(cfg.miId,destino,comando,arg);
   LoRa.beginPacket(); LoRa.print(msg); LoRa.endPacket();
   LoRa.receive();
   DBGLN("Enviado a "+destino+": " + comando + " / " + arg);
@@ -4792,9 +4244,7 @@ bool enviarLoRaComando(const String& destino, const String& comando, const Strin
 // Envia un ACK de confirmacion al emisor (al recibir un comando)
 void enviarAckLoRa(const String& destino){
   delay(30);   // breve pausa para que el emisor vuelva a escuchar
-  String cuerpo = cfg.miId+"#"+destino+"#"+cfg.loraToken+"#ACK#ok";
-  uint16_t crc = crc16(cuerpo);
-  LoRa.beginPacket(); LoRa.print(cuerpo+"#"+String(crc,HEX)); LoRa.endPacket();
+  LoRa.beginPacket(); LoRa.print(armarTrama(cfg.miId,destino,"ACK","ok")); LoRa.endPacket();
   LoRa.receive();
 }
 
@@ -4804,11 +4254,9 @@ bool yaVisto(const String& id){ for(int i=0;i<SEEN_MAX;i++) if(seenIds[i]==id) r
 void marcarVisto(const String& id){ seenIds[seenIdx]=id; seenIdx=(seenIdx+1)%SEEN_MAX; }
 bool peerConocido(const String& id){ for(int i=0;i<cfg.cantPeers;i++) if(cfg.peers[i]==id) return true; return false; }
 
-// Arma un frame de 6 campos (mismo formato que el resto) con su CRC
+// Arma un frame de 6 campos (mismo formato que el resto) con su trailer (crc16 o HMAC segun modo)
 String armarFrameRelay(const String& origen, const String& destino, const String& cmd, const String& arg){
-  String cuerpo = origen+"#"+destino+"#"+cfg.loraToken+"#"+cmd+"#"+arg;
-  uint16_t crc = crc16(cuerpo);
-  return cuerpo+"#"+String(crc,HEX);
+  return armarTrama(origen,destino,cmd,arg);   // mismo armador: conserva el origen y aplica el modo activo
 }
 
 // Ejecuta localmente un comando que llego por relay (CMD -> reglas; alarma remota)
@@ -4997,7 +4445,7 @@ void gestionarWebTx(){
     int idx=agregarEventoMsg("msg_env", "Yo -> "+webTxDest, webTxArg, false, 0, 0);
     bufferEventos[idx].estadoMsg=1; bufferEventos[idx].tsEnvio=millis();
     ultMsgEnvIdx=idx;
-    esperandoAck=true; ackRecibido=false; ackEnviadoMs=millis(); ultEnvioResultado=1;
+    esperandoAck=true; ackRecibido=false; ultEnvioResultado=1;
   }
 }
 
@@ -5019,9 +4467,7 @@ bool encolarCmdLoRa(const String& destino, const String& comando, const String& 
     registrarNivel(1,"LoRa: comando descartado, hay otro en curso ("+cmdPendDesc+")");
     return false;
   }
-  String cuerpo = cfg.miId+"#"+destino+"#"+cfg.loraToken+"#"+comando+"#"+arg;
-  uint16_t crc = crc16(cuerpo);
-  cmdPendFrame    = cuerpo + "#" + String(crc,HEX);
+  cmdPendFrame    = armarTrama(cfg.miId,destino,comando,arg);   // se arma UNA vez; los reintentos reenvian el MISMO frame (mismo ctr)
   cmdPendDest     = destino;
   cmdPendDesc     = comando + (arg.length()? ("/"+arg) : "");
   cmdPendCmd      = comando;
@@ -5030,7 +4476,6 @@ bool encolarCmdLoRa(const String& destino, const String& comando, const String& 
   cmdPendProxMs   = 0;            // enviar en el proximo ciclo del loop
   ackRecibido     = false;
   esperandoAck    = true;
-  ackEnviadoMs    = millis();
   cmdPendActivo   = true;         // se setea ULTIMO: el loop ya ve el frame listo
   return true;
 }
@@ -5097,17 +4542,19 @@ void gestionarNotifMensajes(){
 void procesarMensajeLoRa(const String& msg){
   String c[6];
   int n = loraSeparar(msg, '#', c, 6);
- if(n!=6){ loraRechazados++; DBGLN("LoRa RECHAZADO: formato"); registrarNivel(1, "LoRa rechazado: formato incorrecto"); return; }
+ if(n!=6){ DBGLN("LoRa RECHAZADO: formato"); registrarNivel(1, "LoRa rechazado: formato incorrecto"); return; }
   String de=c[0], para=c[1], auth=c[2], comando=c[3], arg=c[4], crcRx=c[5];
-  if(para != cfg.miId && para != "*"){ loraRechazados++; DBGLN("LoRa IGNORADO: no es para mi"); registrarNivel(1, "LoRa ignorado: no es para mi"); return; }
-  // Nota de seguridad: este token NO autentica de verdad (viaja en claro en la trama; ver la
-  // definicion de loraToken). Es un filtro anti-interferencia, aceptado para este proyecto.
-  if(auth != cfg.loraToken){ loraRechazados++; DBGLN("LoRa RECHAZADO: token"); registrarNivel(1, "LoRa rechazado: token invalido de "+de); return; }
+  if(para != cfg.miId && para != "*"){ DBGLN("LoRa IGNORADO: no es para mi"); registrarNivel(1, "LoRa ignorado: no es para mi"); return; }
+  // Autenticacion segun modo. MAC solo acepta MAC y Token solo Token: una trama del otro modo
+  // no valida (en Token el campo auth no coincide; en MAC el HMAC da distinto). En modo MAC el
+  // campo 'auth' transporta el contador y 'crcRx' transporta el HMAC truncado.
   String cuerpo = de+"#"+para+"#"+auth+"#"+comando+"#"+arg;
-  uint16_t crcCalc = crc16(cuerpo);
-  uint16_t crcArch = (uint16_t)strtol(crcRx.c_str(),NULL,16);
-  if(crcCalc != crcArch){ loraRechazados++; DBGLN("LoRa RECHAZADO: checksum"); registrarNivel(1, "LoRa rechazado: checksum de "+de); return; }
-  loraAceptados++;
+  if(cfg.loraAuthModo==1){
+    if(cfg.claveRed.length()==0 || hmacTrunc(cuerpo)!=crcRx){ DBGLN("LoRa RECHAZADO: MAC"); registrarNivel(1, "LoRa rechazado: MAC invalido de "+de); return; }
+  } else {
+    if(auth != cfg.loraToken){ DBGLN("LoRa RECHAZADO: token"); registrarNivel(1, "LoRa rechazado: token invalido de "+de); return; }
+    if(crc16(cuerpo) != (uint16_t)strtol(crcRx.c_str(),NULL,16)){ DBGLN("LoRa RECHAZADO: checksum"); registrarNivel(1, "LoRa rechazado: checksum de "+de); return; }
+  }
   // Enrutado de malla ANTES del log generico: los frames de relay se reenvian
   // muchas veces y los duplicados se descartan en silencio (cada manejador
   // registra solo lo relevante). Asi no se spamea el log en cada salto/rebote.
@@ -5116,14 +4563,18 @@ void procesarMensajeLoRa(const String& msg){
   if(comando=="RLYACK"){  manejarRelayAckBroadcast(de, arg); return; }
   if(comando=="RLYACKD"){ manejarRelayAckEntrega(de, arg);   return; }
   registrar("LoRa recibido de "+de+": "+comando);
-  // Dedup: si es EXACTAMENTE el mismo frame aceptado recien (<2s), es un reintento
-  // del emisor. Reenviamos el ACK (para que deje de reintentar) pero NO re-ejecutamos.
-  bool duplicado = (crcCalc==ultCrcAceptado) && (millis()-ultCrcMs < 2000);
-  ultCrcAceptado = crcCalc; ultCrcMs = millis();
-  if(duplicado && comando!="ACK"){
-    enviarAckLoRa(de);
-    DBGLN("LoRa: frame duplicado (reintento), ACK reenviado sin re-ejecutar");
-    return;
+  // Anti-replay / dedup de reintentos, segun modo. Los frames de relay (RLY*) ya se cortaron
+  // arriba por msgId, asi que esto aplica solo a comandos DIRECTOS.
+  if(cfg.loraAuthModo==1){
+    uint32_t ctr = (uint32_t)strtoul(auth.c_str(),NULL,10);
+    int av = antiReplay(de, ctr);
+    if(av<0){ registrarNivel(1,"LoRa rechazado: anti-replay de "+de); return; }
+    if(av==0 && comando!="ACK"){ enviarAckLoRa(de); DBGLN("LoRa: reintento (mismo ctr), ACK reenviado sin re-ejecutar"); return; }
+  } else {
+    uint16_t crcCalc = (uint16_t)strtol(crcRx.c_str(),NULL,16);
+    bool duplicado = (crcCalc==ultCrcAceptado) && (millis()-ultCrcMs < 2000);
+    ultCrcAceptado = crcCalc; ultCrcMs = millis();
+    if(duplicado && comando!="ACK"){ enviarAckLoRa(de); DBGLN("LoRa: frame duplicado (reintento), ACK reenviado sin re-ejecutar"); return; }
   }
   String resultado = "";
   if(comando=="IR"){ resultado = ejecutarComandoIR(arg); }
@@ -5135,9 +4586,7 @@ void procesarMensajeLoRa(const String& msg){
     agregarEventoMsg("msg", de+" -> Yo", arg, true, ultimoRSSI, ultimoSNR);
     // Confirmar recepcion al emisor (ACK)
     delay(50);
-    String cuerpo = cfg.miId+"#"+de+"#"+cfg.loraToken+"#ACK#ok";
-    uint16_t crc=crc16(cuerpo);
-    LoRa.beginPacket(); LoRa.print(cuerpo+"#"+String(crc,HEX)); LoRa.endPacket();
+    LoRa.beginPacket(); LoRa.print(armarTrama(cfg.miId,de,"ACK","ok")); LoRa.endPacket();
     LoRa.receive();
   }
   else if(comando=="ESTADO"){ responderEstado(de); resultado="estado enviado"; }
@@ -6990,11 +6439,6 @@ void setup(){
   });
 
   // --- Config / Alarma (Bloque 2a) ---
-  server.on("/api/config",HTTP_GET,[](AsyncWebServerRequest*r){
-    AUTH(r);
-    String j="{\"alarma_activa\":"+String(cfg.alarmaActiva?"true":"false")+"}";
-    r->send(200,"application/json",j);
-  });
   server.on("/api/toggle-alarma",HTTP_GET,[](AsyncWebServerRequest*r){
     AUTH(r);
     cfg.alarmaActiva=!cfg.alarmaActiva;
@@ -7123,13 +6567,6 @@ void setup(){
     String full=String(DIR_BASE)+"/"+id+".txt";
     r->send(200,"application/json", SD.remove(full.c_str())?"{\"ok\":true}":"{\"ok\":false,\"msg\":\"no se pudo eliminar\"}");
   });
-  server.on("/api/ir-emitir-capturado",HTTP_GET,[](AsyncWebServerRequest*r){
-    AUTH(r);
-    if(!capReconocido || capBits==0 || capTipoProto==decode_type_t::UNKNOWN){ r->send(400,"application/json","{\"ok\":false,\"msg\":\"no hay codigo decodificado\"}"); return; }
-    uint16_t rep=(capTipoProto==decode_type_t::SONY)?2:0;
-    bool ok=irsend.send(capTipoProto,capValor,capBits,rep);
-    r->send(200,"application/json", ok?"{\"ok\":true}":"{\"ok\":false,\"msg\":\"protocolo no emitible\"}");
-  });
   server.on("/api/importar",HTTP_POST,[](AsyncWebServerRequest*r){},NULL,
     [](AsyncWebServerRequest*r, uint8_t *data, size_t len, size_t index, size_t total){
       AUTH(r);
@@ -7196,11 +6633,7 @@ void setup(){
     if(!r->hasParam("proto")){ r->send(400,"application/json","{\"ok\":false,\"msg\":\"falta proto\"}"); return; }
     decode_type_t vendor=acProtoDeTexto(r->getParam("proto")->value());
     if(vendor==decode_type_t::UNKNOWN){ r->send(400,"application/json","{\"ok\":false,\"msg\":\"protocolo no soportado\"}"); return; }
-    acCtrl.next.protocol=vendor; acCtrl.next.model=1; acCtrl.next.power=true; acCtrl.next.celsius=true; acCtrl.next.degrees=24;
-    acCtrl.next.mode=stdAc::opmode_t::kCool; acCtrl.next.fanspeed=stdAc::fanspeed_t::kAuto;
-    acCtrl.next.swingv=stdAc::swingv_t::kOff; acCtrl.next.swingh=stdAc::swingh_t::kOff;
-    acCtrl.next.turbo=false; acCtrl.next.quiet=false; acCtrl.next.clean=false;
-    acCtrl.next.light=false; acCtrl.next.econo=false; acCtrl.next.filter=false; acCtrl.next.beep=false; acCtrl.next.sleep=-1;
+    setAcNext(vendor, true, 24, "frio", "auto", false, false, false, false, false);
     bool ok=acCtrl.sendAc();
     r->send(200,"application/json", ok?"{\"ok\":true}":"{\"ok\":false,\"msg\":\"no emitible\"}");
   });
@@ -7595,25 +7028,7 @@ void setup(){
     j+="}";
     r->send(200,"application/json",j);
   });
-  // Descarga de los scripts importadores de IR (convierten .ir/.csv al texto de "Importar")
-  server.on("/ir-script/py",HTTP_GET,[](AsyncWebServerRequest*r){
-    AUTH(r);
-    AsyncWebServerResponse *resp=r->beginResponse(200,"text/x-python",SCRIPT_PY);
-    resp->addHeader("Content-Disposition","attachment; filename=\"convertir_ir.py\"");
-    r->send(resp);
-  });
-  server.on("/ir-script/bat",HTTP_GET,[](AsyncWebServerRequest*r){
-    AUTH(r);
-    AsyncWebServerResponse *resp=r->beginResponse(200,"text/plain",SCRIPT_BAT);
-    resp->addHeader("Content-Disposition","attachment; filename=\"convertir_ir.bat\"");
-    r->send(resp);
-  });
-  server.on("/ir-script/sh",HTTP_GET,[](AsyncWebServerRequest*r){
-    AUTH(r);
-    AsyncWebServerResponse *resp=r->beginResponse(200,"text/x-sh",SCRIPT_SH);
-    resp->addHeader("Content-Disposition","attachment; filename=\"convertir_ir.sh\"");
-    r->send(resp);
-  });
+  // (Los scripts importadores de IR se descargan desde GitHub/GitLab: ya no se sirven del nodo.)
   // Info del firmware disponible en la SD (para el boton "Comprobar firmware en SD")
   server.on("/api/fw-info",HTTP_GET,[](AsyncWebServerRequest*r){
     AUTH(r);
@@ -7925,26 +7340,6 @@ void setup(){
     }
     r->send(404,"application/json","{\"ok\":false,\"msg\":\"no encontrada\"}");
   });
-  server.on("/api/reglas-test",HTTP_GET,[](AsyncWebServerRequest*r){
-    AUTH(r);
-    SdLock _sd;
-    if(!sdOk){ r->send(200,"application/json","{\"error\":\"sin SD\"}"); return; }
-    String j="["; bool primero=true;
-    File dir=SD.open(REGLAS_DIR);
-    if(dir){ File e=dir.openNextFile();
-      while(e){ if(!e.isDirectory()){
-        String slug=slugDe(String(e.name()));
-        Regla rg;
-        if(leerRegla(slug,rg)){
-          if(!primero) j+=","; primero=false;
-          j+="{\"id\":\""+slug+"\",\"nombre\":\""+jsonEscape(rg.nombre)+"\",\"activa\":"+String(rg.activa?"true":"false")+
-             ",\"disp\":\""+rg.dispTipo+" "+rg.dispParam+"\",\"cond\":"+String(rg.cantCond)+",\"accion\":\""+rg.accTipo+"\"}";
-        }
-      } e=dir.openNextFile(); }
-      dir.close();
-    }
-    j+="]"; r->send(200,"application/json",j);
-  });
     // Listar reglas (para la pestana Automatismo)
   server.on("/api/reglas",HTTP_GET,[](AsyncWebServerRequest*r){
     AUTH(r);
@@ -8127,13 +7522,13 @@ void setup(){
   server.on("/api/lora-config",HTTP_GET,[](AsyncWebServerRequest*r){
     AUTH(r);
     // No enviamos el token al navegador (secreto de solo escritura); solo si esta puesto.
-    r->send(200,"application/json","{\"sf\":"+String(cfg.loraSF)+",\"token_set\":"+String(cfg.loraToken.length()?"true":"false")+",\"ttl\":"+String(cfg.relayTtl)+"}");
+    r->send(200,"application/json","{\"sf\":"+String(cfg.loraSF)+",\"token_set\":"+String(cfg.loraToken.length()?"true":"false")+",\"ttl\":"+String(cfg.relayTtl)+",\"authModo\":"+String(cfg.loraAuthModo)+",\"clave_set\":"+String(cfg.claveRed.length()?"true":"false")+"}");
   });
   // Revelado temporal de secretos: SOLO se sirve al abrir Ajustes (bajo AUTH). El navegador
   // los muestra unos segundos y luego borra el dato del DOM; no se guardan en el frontend.
   server.on("/api/secretos",HTTP_GET,[](AsyncWebServerRequest*r){
     AUTH(r);
-    r->send(200,"application/json","{\"lora\":\""+jsonEscape(cfg.loraToken)+"\",\"tg\":\""+jsonEscape(cfg.tgToken)+"\"}");
+    r->send(200,"application/json","{\"lora\":\""+jsonEscape(cfg.loraToken)+"\",\"tg\":\""+jsonEscape(cfg.tgToken)+"\",\"clave\":\""+jsonEscape(cfg.claveRed)+"\"}");
   });
   // Uso del sistema (solo se calcula al pedirlo, al abrir la pestana Estado)
   server.on("/api/sistema-uso",HTTP_GET,[](AsyncWebServerRequest*r){
@@ -8193,9 +7588,18 @@ void setup(){
     if(!r->hasParam("token")){ r->send(400,"application/json","{\"ok\":false}"); return; }
     String t=r->getParam("token")->value(); t.trim();
     if(t.length()==0||t.length()>16||t.indexOf('#')>=0){ r->send(400,"application/json","{\"ok\":false,\"msg\":\"token invalido\"}"); return; }
-    cfg.loraToken=t; guardarConfig();
-    registrar("CONFIG: LoRa token cambiado");
-    r->send(200,"application/json","{\"ok\":true,\"reiniciar\":true}");
+    cfg.loraToken=t; cfg.loraAuthModo=0; guardarConfig();   // guardar token selecciona modo Token
+    registrar("CONFIG: LoRa token cambiado (modo Token)");
+    r->send(200,"application/json","{\"ok\":true}");
+  });
+  server.on("/api/set-clave-red",HTTP_GET,[](AsyncWebServerRequest*r){
+    AUTH(r);
+    if(!r->hasParam("clave")){ r->send(400,"application/json","{\"ok\":false}"); return; }
+    String c=r->getParam("clave")->value(); c.trim();
+    if(c.length()<8||c.length()>64||c.indexOf('#')>=0){ r->send(400,"application/json","{\"ok\":false,\"msg\":\"clave invalida (8 a 64, sin #)\"}"); return; }
+    cfg.claveRed=c; cfg.loraAuthModo=1; guardarConfig();    // guardar clave activa modo MAC
+    registrar("CONFIG: LoRa modo MAC activado (clave de red cambiada)");
+    r->send(200,"application/json","{\"ok\":true}");
   });
   // Explorador de SD: sirve el shell estatico; el navegador ordena/formatea y navega (el nodo pagina en /api/sd-list).
   server.on("/sd-explorer",HTTP_GET,[](AsyncWebServerRequest*r){
@@ -8286,8 +7690,8 @@ void setup(){
     r->send(200,"application/json","{\"texto\":\""+jsonEscape(cfg.bienvenida)+"\",\"alterna\":"+String(cfg.bienvenidaAlterna?"true":"false")+",\"activa\":"+String(cfg.bienvenidaActiva?"true":"false")+"}");
   });
   server.on("/api/set-bienvenida",HTTP_GET,[](AsyncWebServerRequest*r){
-    if(r->hasParam("activa")) cfg.bienvenidaActiva=(r->getParam("activa")->value()=="1");
     AUTH(r);
+    if(r->hasParam("activa")) cfg.bienvenidaActiva=(r->getParam("activa")->value()=="1");
     if(r->hasParam("texto")){ String t=r->getParam("texto")->value(); if(t.length()<=40) cfg.bienvenida=t; }
     if(r->hasParam("alterna")) cfg.bienvenidaAlterna=(r->getParam("alterna")->value()=="1");
     guardarConfig();
